@@ -3,6 +3,9 @@
 Purpose:
     Summarize accuracy vs input-length sweeps stored by ``test_cellfate_division_varying_input.py`` style summaries with baseline overlays.
 
+Used in the paper:
+    Fig. 3g (cell fate) and Fig. 4e (cell division).
+
 Input:
     - CLI ``--summary_file`` default ``varying_input_lengths/summary.json``; ``--output_dir`` default ``plots/varying_input_lengths``.
 

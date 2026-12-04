@@ -3,6 +3,9 @@
 Purpose:
     Plot cell-fate accuracy vs gene-count sweep metrics recorded by ``test_cellfate_varying_genes.py``, overlaying embedding baseline stats.
 
+Used in the paper:
+    Fig. 3f.
+
 Input:
     - CLI ``--summary_file`` default ``varying_genes/summary.json``; ``--baseline_dir`` default ``baseline_results`` for comparison summaries.
 

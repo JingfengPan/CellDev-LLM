@@ -3,6 +3,12 @@
 Purpose:
     Sweep input-window lengths for cellfate and/or division-time pipelines, caching embeddings/tensors per sweep into structured summaries.
 
+Used in the paper:
+    Input-length analysis (Methods): Figs. 3g and 4e. Uses cells with at least one window of 10 consecutive valid time
+    points, one unstratified 80/20 cell-level split per seed shared by all lengths, windows that end at the same time
+    points for every length, predictors with a fixed random state, and (for division) unstandardized targets with
+    unrounded, unclipped predictions.
+
 Input:
     - CLI ``--data_folder`` (default ``data/raw``), ``--base_dir`` (default ``varying_input_lengths``), ``--seed_start`` / ``--n_seeds``,
       ``--task`` ``cellfate`` | ``division_time`` | ``both``, ``--embedding_max_length``, ``--embedding_batch_size``, ``--summary-only``

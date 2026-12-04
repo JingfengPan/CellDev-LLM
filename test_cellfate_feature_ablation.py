@@ -1,13 +1,25 @@
 #!/usr/bin/env python3
 """
 Purpose:
-    Generate cellfate datasets omitting feature groups (genes/size combinations), train embedding heads per configuration across seeds.
+    Cell fate feature ablation for the embedding models (Methods, "Feature ablations"). Rebuilds the cell fate
+    datasets with the same windows and fate-stratified splits as ``generate_dataset.py`` but removes features from
+    every input time point: ``genes`` (gene only; age, volume and surface area removed) and
+    ``volume_surface_genes`` (size + gene; age removed). For each seed, Gemma 3 embeddings are extracted and linear
+    and MLP heads are trained exactly as in ``baseline_embeddings.py``. The full-feature and image settings come
+    from ``baseline_results`` instead.
+
+Used in the paper:
+    Gene-only and size + gene bars of Fig. 3e and the matching embedding columns of Fig. 2b.
 
 Input:
-    - CLI pointing at ``data/raw``, destination ``--output_dir`` default ``cellfate_feature_ablation``, sliding ``--input_length``, ``--seed_start`` / ``--n_seeds``.
+    - CLI ``--data_folder`` (default ``data/raw``), ``--output_dir`` (default ``cellfate_feature_ablation``),
+      ``--input_length`` (default 5), ``--seed_start`` / ``--n_seeds`` (default 42 / 5), ``--gpu``;
+      ``--recalculate-metrics-only`` recomputes metrics from saved predictions.
 
 Output:
-    - Dataset shards plus metric summaries consolidated for plotting scripts within ``output_dir``.
+    - ``<output_dir>/<dataset>/{datasets,results}/`` with per-seed JSONL files and ``results_seed*.json``, and
+      ``<output_dir>/summary.json`` read by ``plot_cellfate_feature_ablation.py`` and
+      ``generate_comparison_heatmaps_by_task.py``.
 """
 
 import os
@@ -395,7 +407,6 @@ def save_cellfate_data_with_features(
             if not isinstance(cell_time_data, dict):
                 continue
             time_points = sorted(cell_time_data.keys(), key=int)
-            time_points = [tp for tp in time_points if int(tp) > 10]
             if len(time_points) < processor.input_length:
                 continue
             

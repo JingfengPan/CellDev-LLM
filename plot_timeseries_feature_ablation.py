@@ -3,6 +3,9 @@
 Purpose:
     Plot timeseries Test MAE bars from ``timeseries_feature_ablation/summary.json`` contrasted with embedding baseline MAE parsed from ``comparison_summary.txt``.
 
+Used in the paper:
+    Fig. 5b.
+
 Input:
     - CLI ``--ablation_dir``, ``--baseline_dir``, ``--output_dir``.
 
@@ -30,7 +33,10 @@ apply_plot_style()
 PLOT_COMBINATIONS = [
     ("gene", ["genes"]),
     ("size + gene", ["volume_surface_genes"]),
+    ("age + size + gene", ["age_volume_surface_genes"]),
 ]
+FULL_FEATURE_KEY = "age_volume_surface_genes"
+
 
 
 def load_ablation_results(ablation_dir: str) -> Dict[str, Dict[str, Dict[str, float]]]:
@@ -153,7 +159,10 @@ def plot_timeseries_feature_ablation_metrics(
         dataset_names.append(label)
         test_mae_vals.append(metrics.get("test_mae", 0.0))
 
-    if baseline:
+    # Fallback only: older ablation runs without the full-feature bundle use the baseline value
+    # (different split and heads, so not directly comparable).
+    if FULL_FEATURE_KEY not in ablation_results and baseline:
+        print("Warning: ablation summary has no age_volume_surface_genes; using baseline for the full-feature bar")
         dataset_names.append("age + size + gene")
         test_mae_vals.append(baseline.get("test_mae", 0.0))
 

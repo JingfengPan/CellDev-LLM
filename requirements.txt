@@ -1,0 +1,13 @@
+# Python 3.10+. Embedding extraction needs a GPU that fits Gemma 3 4B in bfloat16.
+numpy
+pandas
+scipy
+scikit-learn
+matplotlib
+tqdm
+Pillow
+torch
+transformers>=4.50  # Gemma 3 support; 4.54 was used for the paper
+huggingface_hub
+nibabel             # image scripts (CMOS NIfTI volumes)
+plotly              # images/plot_3d_cell_meshes.py only

@@ -1,10 +1,21 @@
 #!/usr/bin/env python3
 """
 Purpose:
-    Evaluate frozen Gemma 3 multimodal embeddings (text ± cell images) with downstream sklearn heads on
-    ``*_allgenes`` datasets: cellfate classification, division-time regression, and rolling-window
-    timeseries regression. Runs multiple pooling strategies (mean/max/last), seeds, optional XGBoost,
-    optional balanced class weights for cellfate, and single vs separate timeseries heads.
+    Main CellDev-LLM pipeline. Extract frozen Gemma 3 4B (``gemma-3-4b-it``) embeddings from serialized cell
+    histories (optionally with the 2D slice of the last input time point) by masked mean pooling over the
+    final-layer hidden states, then train downstream sklearn heads on ``*_allgenes`` datasets: cell fate
+    classification, division-time regression and time-series (multioutput) regression.
+
+Paper configuration (the defaults):
+    ``--pooling mean``, ``--predictors linear mlp_small`` (logistic/ridge regression and a 64-unit MLP),
+    ``--class_weight none``, ``--timeseries_model single``, ``--batch_size 1`` and no truncation, over seeds 42-46.
+    Text tasks: ``--task all_allgenes``; image tasks: ``--task all_image --image-type all`` (raw membrane and
+    segmentation). Max/last pooling, XGBoost, balanced class weights and ``--timeseries_model separate`` are
+    optional extras that are not used in the paper.
+
+Used in the paper:
+    Embedding rows of Fig. 2b and all full-feature (age + size + gene, with or without image) embedding
+    results in Figs. 3-5 and Supplementary Table 2.
 
 Input:
     - CLI (``main()``): ``--task`` (single task or ``all`` / ``all_allgenes`` / ``all_image``); ``--datasets_path``
@@ -14,7 +25,8 @@ Input:
       ``--class_weight`` ``none`` | ``balanced``; ``--recompute_embeddings``; ``--batch_size`` / ``--max_length``;
       ``--timeseries_model`` ``single`` | ``separate``; ``--output_dir`` (default ``baseline_results``); ``--gpu``
       (sets ``CUDA_VISIBLE_DEVICES`` early).
-    - Model weights loaded by ``BaseEmbeddingExtractor`` (default path ``gemma3_4b`` under this repo).
+    - Model weights loaded by ``BaseEmbeddingExtractor`` (default ``DEFAULT_MODEL_PATH`` = ``gemma3_4b/`` next to
+      this script; populate it with ``download_gemma3_4b.py``).
 
 Output:
     - Prediction JSON files under task-specific folders beneath ``{output_dir}/``, typically named like
@@ -80,6 +92,8 @@ except ImportError:
     HAS_XGBOOST = False
 
 DEFAULT_TIMESERIES_OUTPUT_LENGTH = 5
+# Local Hugging Face snapshot of gemma-3-4b-it (see download_gemma3_4b.py).
+DEFAULT_MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gemma3_4b")
 _XGB_DEVICE_MODE_CACHE = None
 
 
@@ -141,7 +155,7 @@ class BaseEmbeddingExtractor:
     
     def __init__(
         self,
-        model_path: str = "/michorlab/jingfeng/virtual_cell/gemma3_4b",
+        model_path: str = DEFAULT_MODEL_PATH,
         text_only: bool = False,
     ):
         self.model_path = model_path
@@ -284,16 +298,11 @@ class BaseEmbeddingExtractor:
                             processor_kwargs["max_length"] = max_length
                         enc = self.processor(**processor_kwargs)
                     else:
-                        # Fallback: text-only processing even if images provided
-                        print(f"  Warning: Images provided but processor not available, using text-only")
-                        tok_kwargs = {
-                            "return_tensors": "pt",
-                            "padding": True,
-                            "truncation": max_length is not None,
-                        }
-                        if max_length is not None:
-                            tok_kwargs["max_length"] = max_length
-                        enc = self.tokenizer(batch_texts, **tok_kwargs)
+                        # Never fall back to text-only here: image results would silently be text-only results.
+                        raise RuntimeError(
+                            "Images were provided but the AutoProcessor failed to load, so they cannot be encoded. "
+                            "Fix the processor installation instead of running image tasks text-only."
+                        )
                 else:
                     # Text-only processing
                     if self.processor is not None:
@@ -1826,6 +1835,9 @@ def run_evaluation_for_pooling(extractor: BaseEmbeddingExtractor,
         print(f"  Skipping {ts_tasks}: embedding-timeseries supports linear/mlp_small only.")
         selected_tasks = [t for t in selected_tasks if t not in ('timeseries_allgenes', 'timeseries_image_allgenes')]
     embeddings_load_dir = os.path.join(output_dir, "embeddings", pooling)
+    # Prediction JSON names do not encode pooling, so non-mean pooling writes to its own folder; otherwise a
+    # --pooling all run would overwrite the mean-pooling predictions (mean paths are unchanged).
+    predictions_dir = output_dir if pooling == "mean" else os.path.join(output_dir, f"pooling_{pooling}")
     
     predictor = EmbeddingPredictor(
         extractor,
@@ -1838,7 +1850,8 @@ def run_evaluation_for_pooling(extractor: BaseEmbeddingExtractor,
         max_length=max_length,
     )
     
-    # Timeseries_allgenes (regression) - one model per (feature, output timepoint)
+    # Timeseries_allgenes (multioutput regression): one multioutput head by default (--timeseries_model single),
+    # or one scalar head per (feature, output timepoint) with --timeseries_model separate.
     if 'timeseries_allgenes' in selected_tasks:
         predictor.extract_embeddings('timeseries_allgenes', seed=seed)
         embedding_cache_key = f"timeseries_allgenes_seed{seed}"
@@ -1886,9 +1899,9 @@ def run_evaluation_for_pooling(extractor: BaseEmbeddingExtractor,
                 ts_res["task"] = "timeseries_allgenes"
                 ts_res["cache_key"] = f"timeseries_allgenes_{timeseries_model}"
                 ts_res["data_task"] = "timeseries_allgenes"
-                predictor.save_predictions(ts_res, output_dir=output_dir)
+                predictor.save_predictions(ts_res, output_dir=predictions_dir)
 
-    # Timeseries_image (regression with images) - one model per (feature, output timepoint)
+    # Timeseries_image (regression with images): same heads as timeseries_allgenes (not reported in the paper)
     if 'timeseries_image_allgenes' in selected_tasks:
         ts_img_cache_key = f"timeseries_image_allgenes_{image_type}"
         predictor.extract_embeddings('timeseries_image_allgenes', seed=seed)
@@ -1938,7 +1951,7 @@ def run_evaluation_for_pooling(extractor: BaseEmbeddingExtractor,
                 ts_res["task"] = f"timeseries_image_allgenes_{image_type}"
                 ts_res["cache_key"] = f"{ts_res['task']}_{timeseries_model}"
                 ts_res["data_task"] = "timeseries_image_allgenes"
-                predictor.save_predictions(ts_res, output_dir=output_dir)
+                predictor.save_predictions(ts_res, output_dir=predictions_dir)
     
     # Cellfate_allgenes (classification with all available genes)
     if 'cellfate_allgenes' in selected_tasks:
@@ -1949,7 +1962,7 @@ def run_evaluation_for_pooling(extractor: BaseEmbeddingExtractor,
             if class_weight_mode == "balanced":
                 cf_res["task"] = "cellfate_allgenes_balanced"
                 cf_res["cache_key"] = "cellfate_allgenes_balanced"
-            predictor.save_predictions(cf_res, output_dir=output_dir)
+            predictor.save_predictions(cf_res, output_dir=predictions_dir)
     
     # Division_time_allgenes (regression) - same dataset as run_ml_baseline_no_embeddings for comparability
     if 'division_time_allgenes' in selected_tasks:
@@ -1957,7 +1970,7 @@ def run_evaluation_for_pooling(extractor: BaseEmbeddingExtractor,
         for pred_type in active_predictors:
             dt_res = predictor.train_predictor('division_time_allgenes', pred_type, 'regression', cache_key='division_time_allgenes', seed=seed, use_target_scaling=use_target_scaling)
             dt_res['pooling'] = pooling
-            predictor.save_predictions(dt_res, output_dir=output_dir)
+            predictor.save_predictions(dt_res, output_dir=predictions_dir)
     
     # Cellfate_image (classification with images) - cache_key and task include image_type for separate outputs
     if 'cellfate_image_allgenes' in selected_tasks:
@@ -1968,7 +1981,7 @@ def run_evaluation_for_pooling(extractor: BaseEmbeddingExtractor,
             cf_img_res['pooling'] = pooling
             cf_img_res["task"] = cf_img_cache_key + ("_balanced" if class_weight_mode == "balanced" else "")
             cf_img_res["cache_key"] = cf_img_res["task"]
-            predictor.save_predictions(cf_img_res, output_dir=output_dir)
+            predictor.save_predictions(cf_img_res, output_dir=predictions_dir)
     
     # Division_time_image (regression with images) - cache_key and task include image_type
     if 'division_time_image_allgenes' in selected_tasks:
@@ -1979,7 +1992,7 @@ def run_evaluation_for_pooling(extractor: BaseEmbeddingExtractor,
             dt_img_res['pooling'] = pooling
             dt_img_res["task"] = dt_img_cache_key
             dt_img_res["cache_key"] = dt_img_cache_key
-            predictor.save_predictions(dt_img_res, output_dir=output_dir)
+            predictor.save_predictions(dt_img_res, output_dir=predictions_dir)
     
     # Save embeddings for this pooling strategy and seed
     predictor.save_embeddings(output_dir=f"{output_dir}/embeddings/{pooling}", seed=seed)
@@ -1992,7 +2005,7 @@ def main():
     parser.add_argument('--gpu', type=str, default='0', help='GPU selector to use: index, GPU-UUID, or MIG-UUID')
     parser.add_argument('--pooling', type=str, default='mean',
                        choices=['mean', 'max', 'last', 'all'],
-                       help='Embedding pooling strategy')
+                       help='Embedding pooling strategy (non-mean predictions go to <output_dir>/pooling_<name>/)')
     parser.add_argument('--task', type=str, default='all',
                        choices=['timeseries_image_allgenes', 'timeseries_allgenes', 'cellfate_allgenes',
                                 'division_time_allgenes', 'cellfate_image_allgenes', 'division_time_image_allgenes',
@@ -2062,8 +2075,7 @@ def main():
         print(f"\nUsing pooling strategy: {args.pooling}")
     
     if args.task == 'all':
-        # 'cellfate_allgenes', 
-        selected_tasks = ['division_time_allgenes', 'timeseries_allgenes',
+        selected_tasks = ['cellfate_allgenes', 'division_time_allgenes', 'timeseries_allgenes',
                          'cellfate_image_allgenes', 'division_time_image_allgenes', 'timeseries_image_allgenes']
     elif args.task == 'all_allgenes':
         selected_tasks = ['cellfate_allgenes', 'division_time_allgenes', 'timeseries_allgenes']

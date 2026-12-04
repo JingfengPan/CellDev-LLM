@@ -4,13 +4,18 @@ Purpose:
     Build publication-style comparison heatmaps across feature bundles (tabular ML vs embedding pipelines) using merged
     metrics from ``baseline_results/comparison_summary.txt`` plus per-task ``summary.json`` files from feature-ablation suites.
 
-Input:
-    - Default inputs include ``baseline_results/comparison_summary.txt``, ``cellfate_feature_ablation/summary.json``,
-      ``division_time_feature_ablation/summary.json``, ``timeseries_feature_ablation/summary.json``,
-      ``ml_feature_ablation_no_embeddings/summary.json`` (paths relative to repo root constants).
+Used in the paper:
+    Fig. 2b (cell fate and cell division heatmaps).
+
+Input (paths relative to the repo root, i.e. this script's directory):
+    - ``baseline_results/comparison_summary.txt``: Gemma-embedding rows and conventional ML rows. Conventional
+      gene / size + gene columns are read from ``*_NO_EMBEDDINGS_GENE`` / ``*_NO_EMBEDDINGS_SIZE_GENE`` blocks when
+      present; otherwise from ``ml_feature_ablation_no_embeddings/summary.json``.
+    - ``cellfate_feature_ablation/summary.json``, ``division_time_feature_ablation/summary.json``,
+      ``timeseries_feature_ablation/summary.json``: Gemma gene / size + gene columns.
 
 Output:
-    - Raster heatmaps written under ``plots/comparison_heatmaps`` (see ``PLOTS_DIR``), DPI ``FONT_SIZE`` scaling via ``plot_style``.
+    - Raster heatmaps written under ``plots/comparison_heatmaps`` (see ``PLOTS_DIR``).
 """
 
 from __future__ import annotations
@@ -36,7 +41,7 @@ from plot_style import (
 
 FONT_SIZE = PLOT_FONT_SIZE
 DPI = 220
-# Repo root (this script lives in virtual_cell/, not plots/).
+# Repo root (this script lives in the repo root, not plots/).
 REPO_ROOT = Path(__file__).resolve().parent
 # Applied after heatmap + colorbar so the sidebar stays aligned with the heatmap.
 # Slightly wider left margin for y-label text (Tabular / Gemma-emb).
@@ -50,6 +55,7 @@ ML_NO_EMBEDDINGS_ABLATION_SUMMARY = (
     REPO_ROOT / "ml_feature_ablation_no_embeddings" / "summary.json"
 )
 PLOTS_DIR = REPO_ROOT / "plots" / "comparison_heatmaps"
+
 
 METRIC_SLUG = {
     "Accuracy (%)": "accuracy",
@@ -109,14 +115,20 @@ def _figure_title(task_prefix: str, metric_label: str) -> str:
 TASK_TO_COL = {
     "CELLFATE_ALLGENES": 2,
     "CELLFATE_ALLGENES_NO_EMBEDDINGS": 2,
+    "CELLFATE_ALLGENES_NO_EMBEDDINGS_GENE": 0,
+    "CELLFATE_ALLGENES_NO_EMBEDDINGS_SIZE_GENE": 1,
     "CELLFATE_IMAGE_ALLGENES_RAWMEMB": 3,
     "CELLFATE_IMAGE_ALLGENES_SEGMENTATION": 4,
     "DIVISION_TIME_ALLGENES": 2,
     "DIVISION_TIME_ALLGENES_NO_EMBEDDINGS": 2,
+    "DIVISION_TIME_ALLGENES_NO_EMBEDDINGS_GENE": 0,
+    "DIVISION_TIME_ALLGENES_NO_EMBEDDINGS_SIZE_GENE": 1,
     "DIVISION_TIME_IMAGE_ALLGENES_RAWMEMB": 3,
     "DIVISION_TIME_IMAGE_ALLGENES_SEGMENTATION": 4,
     "TIMESERIES_ALLGENES": 2,
     "TIMESERIES_ALLGENES_NO_EMBEDDINGS": 2,
+    "TIMESERIES_ALLGENES_NO_EMBEDDINGS_GENE": 0,
+    "TIMESERIES_ALLGENES_NO_EMBEDDINGS_SIZE_GENE": 1,
     "TIMESERIES_IMAGE_ALLGENES_RAWMEMB": 3,
     "TIMESERIES_IMAGE_ALLGENES_SEGMENTATION": 4,
 }
@@ -292,10 +304,11 @@ def load_summary(path: Union[Path, str]) -> Dict[str, Dict[str, Dict[str, float]
         elif task_name.startswith("DIVISION_TIME"):
             p = _parse_division_time(section)
         elif task_name.startswith("TIMESERIES"):
-            if task_name.endswith("_NO_EMBEDDINGS"):
+            # Prefer per-horizon tables (mean over t+1..t+5) so embedding and conventional rows use the same
+            # RMSE definition; fall back to the single overall table for older no-embeddings summaries.
+            p = _parse_timeseries_mean_test(section)
+            if not p and "_NO_EMBEDDINGS" in task_name:
                 p = _parse_timeseries_no_embeddings_simple(section)
-            else:
-                p = _parse_timeseries_mean_test(section)
         else:
             continue
         if p:
@@ -319,7 +332,11 @@ def fill_ml_no_embeddings_rows(
     metric_key: str,
     ablation_kind: str,
 ) -> None:
-    """Rows 0-1 (Tabular linear / MLP), cols 0-1 from ml_feature_ablation_no_embeddings summary."""
+    """Rows 0-1 (Tabular linear / MLP), cols 0-1 from ml_feature_ablation_no_embeddings summary.
+
+    Only fills cells still missing, so ``*_NO_EMBEDDINGS_GENE`` / ``*_SIZE_GENE`` blocks in the comparison summary
+    take precedence.
+    """
     task_key = TASK_PREFIX_TO_ML_SUMMARY_TASK.get(task_prefix.upper())
     if not task_key:
         return
@@ -337,7 +354,7 @@ def fill_ml_no_embeddings_rows(
             for ri, pred in ((ROW_NO_EMB_LINEAR, "linear"), (ROW_NO_EMB_MLP, "mlp_small")):
                 node = agg.get(pred) or {}
                 m = node.get(json_key) or {}
-                if "mean" in m:
+                if "mean" in m and np.isnan(mat[ri, col]):
                     mat[ri, col] = float(m["mean"]) * 100.0
     elif ablation_kind == "regression":
         field = f"test_{metric_key}"
@@ -347,7 +364,7 @@ def fill_ml_no_embeddings_rows(
             for ri, pred in ((ROW_NO_EMB_LINEAR, "linear"), (ROW_NO_EMB_MLP, "mlp_small")):
                 node = agg.get(pred) or {}
                 m = node.get(field) or {}
-                if "mean" in m:
+                if "mean" in m and np.isnan(mat[ri, col]):
                     mat[ri, col] = float(m["mean"])
 
 
@@ -396,7 +413,7 @@ def build_matrix(
         col = TASK_TO_COL.get(task_name)
         if col is None:
             continue
-        is_no_emb = task_name.endswith("_NO_EMBEDDINGS")
+        is_no_emb = "_NO_EMBEDDINGS" in task_name
         for mk in ("linear", "mlp_small"):
             if mk not in models or metric_key not in models[mk]:
                 continue

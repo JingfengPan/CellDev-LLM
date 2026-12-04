@@ -3,6 +3,9 @@
 Purpose:
     Generate feature-ablated datasets per bundle (genes-only vs geometry-aware stacks) and train ML-only baselines across tasks before merging metrics into ``summary.json``.
 
+Used in the paper:
+    Gene-only and size + gene columns of the conventional rows in Fig. 2b.
+
 Input:
     - CLI roots ``--output_root`` default ``ml_feature_ablation_no_embeddings``, optional overrides ``--datasets_root``, ``--ml_output_dir``, ``--summary_json``,
       ``--task`` filters, toggles ``--skip_generate``, sliding lengths, ``--timeseries_model``, ``--predictors``, ``--gpu``.
@@ -42,6 +45,12 @@ ABLATION_BUNDLES: List[Tuple[str, Dict[str, bool], str]] = [
         "volume_surface_genes",
         {"volume": True, "surface_area": True, "age": False, "genes": True},
         "volume + surface_area + genes",
+    ),
+    # Full feature set on the same ablation split, so all bundles are directly comparable.
+    (
+        "age_volume_surface_genes",
+        {"volume": True, "surface_area": True, "age": True, "genes": True},
+        "age + volume + surface_area + genes",
     ),
 ]
 
@@ -272,7 +281,7 @@ def main() -> None:
         nargs="+",
         default=["linear", "mlp_small"],
         choices=["linear", "mlp_small", "xgboost"],
-        help="Default: xgboost only (ML no-embeddings)",
+        help="Predictor(s) to run (default: linear mlp_small, as in the paper; xgboost is optional and unused).",
     )
     parser.add_argument(
         "--gpu",

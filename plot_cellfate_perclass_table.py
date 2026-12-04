@@ -2,6 +2,9 @@
 Purpose:
     Render a matplotlib table image summarizing per-class cell-fate counts, accuracy (%), and AUROC from one saved test predictions JSON.
 
+Used in the paper:
+    Fig. 3b (embedding + MLP, age + size + gene + segmented image, seed 42).
+
 Input:
     - CLI ``--predictions-json`` default ``baseline_results/cellfate_image_allgenes_segmentation/mlp_small_*_seed42_test.json``;
       ``--output`` PNG destination alongside baseline outputs.
@@ -93,8 +96,8 @@ def main() -> None:
 
     col_labels = [
         "Cell fate",
-        "Test sample size",
-        "Prediction accuracy (%)",
+        "Test windows",
+        "Recall (%)",
         "Test AUROC (%)",
     ]
     cell_text = []
@@ -123,7 +126,7 @@ def main() -> None:
 
     for i, r in enumerate(rows, start=1):
         _, _, acc_pct, auc = r
-        if acc_pct > 60:
+        if acc_pct > 70:
             table[(i, 2)].set_text_props(color="red")
         if auc is not None and auc > 0.90:
             table[(i, 3)].set_text_props(color="red")

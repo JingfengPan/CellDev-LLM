@@ -1,13 +1,15 @@
 """
 Purpose:
-    Quick standalone matplotlib script rendering a normalized confusion matrix for a fixed ``cellfate_image_*`` predictor JSON.
+    Quick standalone matplotlib script rendering a confusion matrix (cell counts) for a fixed ``cellfate_image_*`` predictor JSON.
+
+Used in the paper:
+    Fig. 3d (embedding + MLP, age + size + gene + segmented image, seed 42).
 
 Input:
     - Hard-coded constants ``BASELINE_DIR``, ``TASK``, ``PREDICTOR_TYPE``, ``SEED`` selecting ``baseline_results/.../{predictor}_{task}_seed{SEED}_test.json``.
 
 Output:
-    - PNG at ``./baseline_results/cellfate_allgenes/cellfate_allgenes_confusion_matrix_{PREDICTOR_TYPE}_seed{SEED}.png``.
-      Predictions are read from ``TASK`` / ``pred_file`` (defaults target ``cellfate_image_*`` JSON names).
+    - PNG at ``baseline_results/{TASK}/{TASK}_confusion_matrix_{PREDICTOR_TYPE}_seed{SEED}.png`` (next to the predictions it plots).
 """
 
 import os
@@ -63,13 +65,13 @@ if cb.ax.yaxis.label is not None:
     cb.ax.yaxis.label.set_size(FONT_SIZE)
 
 plt.setp(ax.get_xticklabels(), rotation=45, ha="right")
-ax.set_title("Cell count", fontsize=FONT_SIZE)
-ax.set_xlabel("Cell fate count in prediction", fontsize=FONT_SIZE)
-ax.set_ylabel("Cell fate count in reality", fontsize=FONT_SIZE)
+ax.set_title("Window count", fontsize=FONT_SIZE)
+ax.set_xlabel("Prediction", fontsize=FONT_SIZE)
+ax.set_ylabel("Ground truth", fontsize=FONT_SIZE)
 ax.tick_params(axis="both", labelsize=FONT_SIZE)
 plt.tight_layout()
 
-out_path = f"./baseline_results/cellfate_allgenes/cellfate_allgenes_confusion_matrix_{PREDICTOR_TYPE}_seed{SEED}.png"
+out_path = os.path.join(ROOT_DIR, BASELINE_DIR, TASK, f"{TASK}_confusion_matrix_{PREDICTOR_TYPE}_seed{SEED}.png")
 os.makedirs(os.path.dirname(out_path), exist_ok=True)
 plt.savefig(out_path, dpi=300, bbox_inches="tight")
 print("Saved confusion matrix to:", out_path)

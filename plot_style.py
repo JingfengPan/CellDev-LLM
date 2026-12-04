@@ -2,6 +2,9 @@
 Purpose:
     Central place for matplotlib sizing/font/grid constants (``plot_style.apply_plot_style``) reused across plotting utilities so papers share typography.
 
+Used in the paper:
+    Shared figure style for all plotting scripts.
+
 Input:
     - Imported by other modules; optional runtime tweaks occur via constants defined near module top.
 

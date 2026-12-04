@@ -1,13 +1,29 @@
 #!/usr/bin/env python3
 """
 Purpose:
-    Convert raw alive-cell JSON dumps under ``data/raw`` into standardized JSONL train/test splits for each supervised task:
-    sliding-window timeseries (optional images), stratified cellfate, regression division-time targets, or bundled ``all_*`` modes.
+    Build the task datasets of the paper (Methods, "Dataset construction" and "Train-test splits") from the per-cell
+    alive JSON files (``sample_*_alive.json``). Each valid time point (volume and surface area present and nonzero) is
+    serialized as ``Time_t: volume=..., surface_area=..., age=..., gene_g=..., ...`` with integer age, four-decimal
+    values and zero-valued genes omitted; promoter values are used for genes measured with both reporters.
+    Sliding windows of ``--input_length`` time points (default 5) are built for:
+      - cell fate (``cellfate_*``): terminal fate at the last input time point, 7 classes (Unspecified/Other/Unknown
+        windows dropped); split per fate class (1 cell -> train, 2 cells -> 1/1, otherwise 80/20).
+      - cell division (``division_time_*``): time points from the last input time point to the first observed time
+        point of either daughter (parent -> children from ``lineage_tree_children.csv``); only cells with an observed
+        division.
+      - time series (``timeseries_*``): the next ``--output_length`` time points (default 5) as the target.
+    Division and time-series tasks share one 80/20 cell-level split per seed. ``*_image_allgenes`` variants store the
+    raw-membrane and segmentation slice paths of every input time point (the models use only the last one).
+
+Used in the paper:
+    All main datasets (seeds 42-46): ``--task all_allgenes`` and ``--task all_image``.
 
 Input:
     - CLI: ``--task`` among ``timeseries_*``, ``cellfate_*``, ``division_time_*``, ``all_allgenes``, ``all_image``; sliding lengths
       ``--input_length`` / ``--output_length`` (timeseries); ``--data_folder`` default ``data/raw``; ``--datasets_path`` output root default ``data/datasets``;
-      optional ``--image_base_dir`` defaulting to ``images/cell_slices``; ``--n_splits`` / ``--seed_start`` controlling replicate splits.
+      optional ``--image_base_dir`` defaulting to ``images/cell_slices`` next to this script; ``--n_splits`` / ``--seed_start``
+      controlling replicate splits (default 5 splits, seeds 42-46).
+    - ``lineage_tree_children.csv`` in the parent folder of ``--data_folder`` (i.e. ``data/``) for division times.
 
 Output:
     - JSONL files such as ``{datasets_path}/train/{task}_train_seed{N}.jsonl`` and paired ``test/`` files for each seed requested.
@@ -35,7 +51,7 @@ class DatasetProcessor:
             input_length: Number of input time points for sliding window
             output_length: Number of output time points to predict (for timeseries only)
             datasets_path: Path for final dataset files
-            image_base_dir: Base directory for cell slice images (default: virtual_cell/images/cell_slices)
+            image_base_dir: Base directory for cell slice images (default: images/cell_slices next to this script)
         """
         self.json_folder_path = json_folder_path
         self.task = task
@@ -45,7 +61,7 @@ class DatasetProcessor:
         
         # Image-related paths
         if image_base_dir is None:
-            # Default to virtual_cell/images/cell_slices relative to the script location
+            # Default to images/cell_slices relative to the script location
             script_dir = os.path.dirname(os.path.abspath(__file__))
             self.image_base_dir = os.path.join(script_dir, "images", "cell_slices")
         else:
@@ -475,7 +491,7 @@ class DatasetProcessor:
                     continue
 
                 # Check if this cell has at least one valid window
-                # (valid geometry and all core genes)
+                # (valid geometry at every time point)
                 has_valid_window = False
                 for start_idx in range(len(time_points) - self.input_length + 1):
                     window_times = time_points[start_idx:start_idx + self.input_length]
@@ -574,14 +590,13 @@ class DatasetProcessor:
 
     def _save_cellfate_allgenes_data(self, train_dir: str, test_dir: str, seed: int = 42):
         """Save cellfate data for alive cells with all available genes.
-        Only includes data where all time points have valid geometry and all core genes.
-        Uses all available genes instead of just the 19 target genes.
+        Only includes windows in which every time point has valid geometry; all available genes are serialized.
+        Uses the fate-stratified cell-level split (``_get_cellfate_stratified_split``).
         
         Args:
             train_dir: Directory for training data
             test_dir: Directory for test data
-            train_cells: Optional pre-computed set of train cells (sample_idx, cell_name)
-            test_cells: Optional pre-computed set of test cells (sample_idx, cell_name)
+            seed: Split seed (also used in the output file names)
         """
         # Load raw JSON files (alive cells)
         raw_data = self.load_json_files(state='alive')
@@ -609,7 +624,7 @@ class DatasetProcessor:
                     window_times = time_points[start_idx:start_idx + self.input_length]
                     current_time = int(window_times[-1])
                     
-                    # Validate all time points in this window have valid geometry and all core genes
+                    # Validate that all time points in this window have valid geometry
                     all_valid = True
                     for tp_str in window_times:
                         rec = cell_time_data.get(tp_str)
@@ -1027,8 +1042,8 @@ class DatasetProcessor:
                     f_test.write(json.dumps(entry) + "\n")
 
     def save_datasets(self, output_path: str = None, n_splits: int = 5, seed_start: int = 42):
-        """Save final datasets for alive cells with all core genes available.
-        Only includes data where all time points have valid geometry and all 14 core genes.
+        """Save final datasets for alive cells with all available genes.
+        Only includes windows in which every time point has valid geometry (volume and surface area nonzero).
         Uses unified train/test split for timeseries and division_time tasks.
         Uses stratified split by cell fate category for cellfate and cellfate_allgenes tasks.
         

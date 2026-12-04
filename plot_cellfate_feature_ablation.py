@@ -3,6 +3,9 @@
 Purpose:
     Plot bar charts contrasting ``cellfate_feature_ablation`` sweep metrics against full-feature embedding baselines parsed from ``comparison_summary.txt``.
 
+Used in the paper:
+    Fig. 3e.
+
 Input:
     - CLI ``--ablation_dir`` default ``cellfate_feature_ablation``; ``--baseline_dir`` default ``baseline_results``;
       optional ``--output_path`` override.

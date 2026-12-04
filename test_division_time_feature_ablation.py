@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
 """
 Purpose:
-    Mirror ``test_cellfate_feature_ablation`` but target division-time regression objectives across engineered features.
+    Cell division feature ablation for the embedding models, the counterpart of ``test_cellfate_feature_ablation.py``.
+    Rebuilds the division-time datasets with the same windows and unified cell-level splits as ``generate_dataset.py``
+    but removes features from every input time point (``genes``: gene only; ``volume_surface_genes``: size + gene),
+    then extracts Gemma 3 embeddings and trains linear and MLP regressors with standardized targets and the same
+    output constraints as the main analysis (rounded, clipped to [0, 100]).
+
+Used in the paper:
+    Gene-only and size + gene bars of Fig. 4c and the matching embedding columns of Fig. 2b.
 
 Input:
-    - CLI ``--data_folder``, ``--output_dir`` default ``division_time_feature_ablation``, ``--input_length``, ``--seed_start`` / ``--n_seeds``.
+    - CLI ``--data_folder`` (default ``data/raw``), ``--output_dir`` (default ``division_time_feature_ablation``),
+      ``--input_length`` (default 5), ``--seed_start`` / ``--n_seeds`` (default 42 / 5), ``--gpu``.
 
 Output:
-    - JSON summaries plus prediction caches consumed by division-time plotting utilities.
+    - Per-dataset datasets, ``results_seed*.json`` and predictions under ``<output_dir>/<dataset>/``, and
+      ``<output_dir>/summary.json`` read by ``plot_division_time_feature_ablation.py`` and
+      ``generate_comparison_heatmaps_by_task.py``.
 """
 
 import os
@@ -20,7 +30,6 @@ import argparse
 from typing import Dict, List, Set, Tuple
 from generate_dataset import DatasetProcessor
 from baseline_embeddings import BaseEmbeddingExtractor
-from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import Ridge
 from sklearn.neural_network import MLPRegressor
@@ -88,108 +97,36 @@ def get_unified_cell_split_division_time(
     processor: DatasetProcessor,
     seed: int = 42
 ) -> Tuple[Set[Tuple[int, str]], Set[Tuple[int, str]]]:
-    """Get unified train/test split for division_time using cells that meet the minimum requirements.
-    
-    This ensures all feature configurations use the same cell set for fair comparison.
-    
+    """Return the main dataset's train/test cell split (same as ``generate_dataset.py``).
+
+    Uses ``DatasetProcessor._get_unified_train_test_split`` so the ablation bundles are evaluated on exactly the
+    same train/test cells as ``division_time_allgenes`` in ``baseline_results`` (paired comparison).
+
     Args:
-        processor: DatasetProcessor instance
+        processor: DatasetProcessor instance (its ``input_length`` must match the main datasets, default 5)
         seed: Seed for train/test split
-    
+
     Returns:
         Tuple of (train_cells, test_cells) sets
     """
-    import csv
-    raw_data = processor.load_json_files(state='alive')
-    
-    # Load lineage tree to find division times
-    lineage_path = os.path.join(os.path.dirname(processor.json_folder_path), 'lineage_tree_children.csv')
-    parent_to_children = {}
-    if os.path.exists(lineage_path):
-        with open(lineage_path, 'r') as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                parent = row['parent']
-                child1 = row['child1']
-                child2 = row['child2']
-                if child1 and child2:
-                    parent_to_children[parent] = [child1, child2]
-    else:
-        print(f"    Warning: Lineage tree file not found at {lineage_path}")
-        return set(), set()
-    
-    # Find first time for each cell
-    cell_first_time = {}
-    for sample_num, sample in raw_data:
-        for cell_name, cell_time_data in sample.items():
-            if isinstance(cell_time_data, dict):
-                time_points = sorted(cell_time_data.keys(), key=int)
-                if len(time_points) > 0:
-                    cell_first_time[(sample_num, cell_name)] = int(time_points[0])
-    
-    # Collect valid cells (cells that have children and meet minimum requirements)
-    valid_cells = []
-    for sample_num, sample in raw_data:
-        for cell_name, cell_time_data in sample.items():
-            if not isinstance(cell_time_data, dict):
-                continue
-            
-            # Only process cells that have children (i.e., will divide)
-            if cell_name not in parent_to_children:
-                continue
-            
-            children = parent_to_children[cell_name]
-            child_first_times = []
-            for child_name in children:
-                first_time = cell_first_time.get((sample_num, child_name))
-                if first_time is not None:
-                    child_first_times.append(first_time)
-            
-            if len(child_first_times) != len(children):
-                continue
-            
-            time_points = sorted(cell_time_data.keys(), key=int)
-            time_points = [tp for tp in time_points if int(tp) > 10]
-            
-            if len(time_points) < processor.input_length:
-                continue
-            
-            division_time = min(child_first_times)
-            
-            # Check if cell has at least one valid window
-            has_valid_window = False
-            for start_idx in range(len(time_points) - processor.input_length + 1):
-                window_times = time_points[start_idx:start_idx + processor.input_length]
-                current_time = int(window_times[-1])
-                
-                # Skip if current time is at or after division
-                if current_time >= division_time:
-                    continue
-                
-                all_valid = True
-                for tp_str in window_times:
-                    rec = cell_time_data.get(tp_str)
-                    if not processor.is_valid_timepoint(rec):
-                        all_valid = False
-                        break
-                
-                if all_valid:
-                    has_valid_window = True
-                    break
-            
-            if has_valid_window:
-                valid_cells.append((sample_num, cell_name))
-    
-    if len(valid_cells) == 0:
-        return set(), set()
-    
-    # Create unified train/test split
-    cell_indices = np.arange(len(valid_cells))
-    train_idx, test_idx = train_test_split(cell_indices, test_size=0.2, random_state=seed)
-    train_cells = {valid_cells[int(i)] for i in train_idx}
-    test_cells = {valid_cells[int(i)] for i in test_idx}
-    
-    return train_cells, test_cells
+    return processor._get_unified_train_test_split(seed=seed)
+
+
+def _fit_predict_division(model, train_X, test_X, train_y):
+    """Fit on standardized targets and apply the baseline output constraints.
+
+    Matches ``baseline_embeddings.EmbeddingPredictor.train_predictor`` for division_time (target StandardScaler,
+    inverse transform, non-negative integer clipped to [0, 100]) so ablation and baseline numbers are comparable.
+    """
+    y_scaler = StandardScaler()
+    train_y = np.asarray(train_y, dtype=float).reshape(-1, 1)
+    model.fit(train_X, y_scaler.fit_transform(train_y).ravel())
+
+    def _predict(X):
+        pred = y_scaler.inverse_transform(model.predict(X).reshape(-1, 1)).ravel()
+        return np.clip(np.round(np.maximum(pred, 0.0)), 0.0, 100.0)
+
+    return _predict(train_X), _predict(test_X)
 
 
 def save_division_time_data_with_features(
@@ -264,7 +201,6 @@ def save_division_time_data_with_features(
                 continue
             
             time_points = sorted(cell_time_data.keys(), key=int)
-            time_points = [tp for tp in time_points if int(tp) > 10]
             
             if len(time_points) < processor.input_length:
                 continue
@@ -425,10 +361,9 @@ def test_division_time_with_features(
     # Train linear predictor
     print(f"      Training linear predictor...")
     linear_predictor = Ridge(alpha=1.0, random_state=split_seed)
-    linear_predictor.fit(train_X, train_outputs)
-    
-    train_pred_linear = linear_predictor.predict(train_X)
-    test_pred_linear = linear_predictor.predict(test_X)
+    train_pred_linear, test_pred_linear = _fit_predict_division(
+        linear_predictor, train_X, test_X, train_outputs
+    )
     
     # Compute metrics
     train_pearson, _ = pearsonr(train_outputs, train_pred_linear)
@@ -457,10 +392,9 @@ def test_division_time_with_features(
         random_state=split_seed,
         early_stopping=True
     )
-    mlp_predictor.fit(train_X, train_outputs)
-    
-    train_pred_mlp = mlp_predictor.predict(train_X)
-    test_pred_mlp = mlp_predictor.predict(test_X)
+    train_pred_mlp, test_pred_mlp = _fit_predict_division(
+        mlp_predictor, train_X, test_X, train_outputs
+    )
     
     # Compute metrics
     train_pearson, _ = pearsonr(train_outputs, train_pred_mlp)
@@ -541,6 +475,8 @@ def main():
     datasets = [
         {'name': 'genes', 'config': {'volume': False, 'surface_area': False, 'age': False, 'genes': True}, 'genes': all_genes, 'description': 'genes only'},
         {'name': 'volume_surface_genes', 'config': {'volume': True, 'surface_area': True, 'age': False, 'genes': True}, 'genes': all_genes, 'description': 'volume + surface_area + genes'},
+        # Full feature set on the same ablation split and heads, so all three bars are directly comparable.
+        {'name': 'age_volume_surface_genes', 'config': {'volume': True, 'surface_area': True, 'age': True, 'genes': True}, 'genes': all_genes, 'description': 'age + volume + surface_area + genes'},
     ]
     
     print("\nStep 1: Generating unified cell splits...")

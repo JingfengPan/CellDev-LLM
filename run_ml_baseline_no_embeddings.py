@@ -3,13 +3,25 @@
 Purpose:
     Train classical ML heads directly on engineered gene/size tensors without Gemma embeddings for ``cellfate_allgenes``, ``division_time_allgenes``, and ``timeseries_allgenes``.
 
+Used in the paper:
+    Conventional baselines with age + size + gene inputs (rows "Machine learning" in Fig. 2b, "Conventional" in
+    Supplementary Table 2, and the ridge-regression time-series comparison). Run with the defaults
+    (``--features age_size_gene``, ``--predictors linear mlp_small``, no ``--time_index``).
+
 Input:
-    - CLI ``--datasets_path``, ``--output_dir`` default ``baseline_results``, ``--task`` multi-select or ``all``, ``--data_folder`` for regeneration hooks,
-      ``--seed_start`` / ``--n_seeds``, ``--timeseries_model`` ``single`` | ``separate``, ``--predictors`` sklearn/xgboost choices, ``--gpu`` for XGBoost,
-      maintenance flag ``--regenerate_timeseries_no_embeddings_summary``.
+    - CLI ``--datasets_path`` (default ``data/datasets``), ``--output_dir`` (default ``baseline_results``),
+      ``--task`` multi-select or ``all``, ``--seed_start`` / ``--n_seeds``, ``--timeseries_model`` ``single`` | ``separate``,
+      ``--predictors`` sklearn choices, ``--features`` ``age_size_gene`` | ``size_gene`` | ``gene`` (input features), ``--time_index``,
+      ``--save_predictions`` ``all`` | ``test`` | ``none``, maintenance flag ``--regenerate_timeseries_no_embeddings_summary``.
 
 Output:
     - Prediction JSON + ``comparison_summary.txt`` fragments under ``output_dir`` mirroring embedding pipeline naming for downstream harmonization.
+
+Notes:
+    - Runs on CPU without torch or transformers (only numpy + scikit-learn are required).
+    - ``load_data_for_task`` / ``parse_timeseries_output`` are inlined from ``baseline_embeddings.py`` so it no longer has to be importable.
+    - cellfate / division_time features concatenate every input time point, i.e. the same 5-time-point window
+      that Gemma sees.
 """
 
 import os
@@ -20,27 +32,6 @@ import argparse
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Any, Optional, Tuple
-
-# Set CUDA device (for XGBoost / torch)
-def _set_cuda_visible_devices_from_argv() -> str:
-    """Parse GPU selector from sys.argv (index, GPU-UUID, or MIG-UUID)."""
-    gpu_selector = "0"
-    for i, arg in enumerate(sys.argv):
-        if arg == '--gpu' and i + 1 < len(sys.argv):
-            gpu_selector = str(sys.argv[i + 1]).strip()
-            break
-        if arg.startswith('--gpu='):
-            gpu_selector = str(arg.split('=', 1)[1]).strip()
-            break
-    return gpu_selector or "0"
-
-
-# Set CUDA_VISIBLE_DEVICES early (before importing torch/xgboost)
-_early_gpu_selector = _set_cuda_visible_devices_from_argv()
-os.environ["CUDA_VISIBLE_DEVICES"] = _early_gpu_selector
-# Only print when run as main
-if __name__ == "__main__":
-    print(f"Using GPU selector '{_early_gpu_selector}' (CUDA_VISIBLE_DEVICES={_early_gpu_selector})")
 
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression, Ridge
@@ -62,20 +53,81 @@ try:
 except Exception:
     torch = None
 
-# Add project root for imports
-_script_dir = os.path.dirname(os.path.abspath(__file__))
-if _script_dir not in sys.path:
-    sys.path.insert(0, _script_dir)
+# Relative to the working directory (repo root), like the other scripts.
+DEFAULT_DATASETS_PATH = os.path.join("data", "datasets")
+DEFAULT_OUTPUT_DIR = "baseline_results"
 
-try:
-    from baseline_embeddings import load_data_for_task, parse_timeseries_output
-except Exception:
-    # Allow summary regeneration utilities to run in lightweight environments
-    # where heavy training dependencies (e.g., transformers) are unavailable.
-    load_data_for_task = None  # type: ignore[assignment]
-    parse_timeseries_output = None  # type: ignore[assignment]
+
+def load_data_for_task(task: str, seed: int = 42, base_dir: str = None) -> Tuple[List[Dict], List[Dict]]:
+    """Load ``{base_dir}/train/{task}_train_seed{seed}.jsonl`` and the matching test file.
+
+    Inlined from ``baseline_embeddings.py`` (identical logic, explicit UTF-8 encoding).
+    """
+    if base_dir is None:
+        base_dir = DEFAULT_DATASETS_PATH
+    train_path = os.path.join(base_dir, "train", f"{task}_train_seed{seed}.jsonl")
+    test_path = os.path.join(base_dir, "test", f"{task}_test_seed{seed}.jsonl")
+
+    train_data = []
+    test_data = []
+
+    with open(train_path, 'r', encoding='utf-8') as f:
+        for line in f:
+            if line.strip():
+                train_data.append(json.loads(line))
+
+    with open(test_path, 'r', encoding='utf-8') as f:
+        for line in f:
+            if line.strip():
+                test_data.append(json.loads(line))
+
+    return train_data, test_data
+
+
+def parse_timeseries_output(output_text: str, genes: List[str]) -> np.ndarray:
+    """Parse all timepoint blocks of a timeseries output into one concatenated vector.
+
+    Inlined from ``baseline_embeddings.py``. Per-timepoint order: [volume, surface_area, age, gene_*...].
+    """
+    blocks = [b.strip() for b in re.split(r'\|', output_text) if 'Time_' in b]
+    vec_dim = 3 + len(genes)
+    all_vecs: List[np.ndarray] = []
+
+    for block in blocks:
+        state = {}
+        age = re.search(r'age=([\d.]+)', block)
+        if age:
+            state['age'] = float(int(round(float(age.group(1)))))
+        vol = re.search(r'volume=([\d.]+)', block)
+        if vol:
+            state['volume'] = float(vol.group(1))
+        sa = re.search(r'surface_area=([\d.]+)', block)
+        if sa:
+            state['surface_area'] = float(sa.group(1))
+        for gene_name, gene_value in re.findall(r'gene_([\w.-]+)=([\d.]+)', block):
+            state[f'gene_{gene_name}'] = float(gene_value)
+        vec: List[float] = [
+            float(state.get('volume', 0.0)),
+            float(state.get('surface_area', 0.0)),
+            float(state.get('age', 0.0)),
+        ]
+        for g in genes:
+            vec.append(float(state.get(f'gene_{g}', 0.0)))
+        all_vecs.append(np.array(vec, dtype=float))
+
+    if not all_vecs:
+        return np.zeros((vec_dim,), dtype=float)
+
+    return np.concatenate(all_vecs, axis=0)
+
 
 DEFAULT_TIMESERIES_OUTPUT_LENGTH = 5
+# Per-time-point non-gene features kept for each --features option (genes are always included).
+FEATURE_SET_PREFIX = {
+    "age_size_gene": ['volume', 'surface_area', 'age'],
+    "size_gene": ['volume', 'surface_area'],
+    "gene": [],
+}
 MODEL_ORDER = ['linear', 'mlp_small', 'xgboost']
 # XGBoost + sklearn: keep 1 job so MultiOutputRegressor does not spawn one Loky process per
 # output (hundreds for timeseries). Also avoids many concurrent GPU contexts / OOM.
@@ -232,7 +284,8 @@ def extract_genes_from_input(input_text: str) -> List[str]:
 def extract_features_from_input(
     input_text: str,
     gene_order: List[str],
-    use_all_timepoints: bool = False
+    feature_set: str = "age_size_gene",
+    include_time: bool = False,
 ) -> np.ndarray:
     """
     Extract feature vector from input text.
@@ -240,18 +293,22 @@ def extract_features_from_input(
     Args:
         input_text: "Time_X: volume=..., surface_area=..., age=..., gene_g1=... | Time_Y: ..."
         gene_order: Ordered list of gene names for consistent feature ordering
-        use_all_timepoints: If True, concatenate all timepoints; if False, use last timepoint only
+        feature_set: "age_size_gene" (all), "size_gene" (drop age) or "gene" (drop age, volume, surface area)
+        include_time: prepend the absolute ``Time_t`` index of each time point (default False)
     
     Returns:
-        Feature array: [vol, sa, age, g1, g2, ...] per timepoint, concatenated if use_all_timepoints
+        Feature array: [vol, sa, age, g1, g2, ...] per timepoint (minus dropped features), concatenated over all
+        timepoints; with ``include_time`` the absolute ``Time_t`` index is prepended to each timepoint.
     """
     blocks = [b.strip() for b in re.split(r'\|', input_text) if 'Time_' in b]
     if not blocks:
-        vec_dim = 3 + len(gene_order)
-        return np.zeros(vec_dim * (len(blocks) + 1) if use_all_timepoints else vec_dim)
+        vec_dim = int(include_time) + len(FEATURE_SET_PREFIX[feature_set]) + len(gene_order)
+        return np.zeros(vec_dim)
 
     def parse_block(block: str) -> np.ndarray:
         state = {}
+        t = re.search(r'Time_(\d+)', block)
+        time_index = float(t.group(1)) if t else 0.0
         vol = re.search(r'volume=([\d.]+)', block)
         state['volume'] = float(vol.group(1)) if vol else 0.0
         sa = re.search(r'surface_area=([\d.]+)', block)
@@ -264,15 +321,12 @@ def extract_features_from_input(
         # Allow dots in gene names to keep alignment with dataset/embedding pipelines
         for gene_name, gene_value in re.findall(r'gene_([\w.-]+)=([\d.]+)', block):
             state[f'gene_{gene_name}'] = float(gene_value)
-        vec = [state.get('volume', 0.0), state.get('surface_area', 0.0), state.get('age', 0.0)]
+        vec = ([time_index] if include_time else []) + [state.get(k, 0.0) for k in FEATURE_SET_PREFIX[feature_set]]
         for g in gene_order:
             vec.append(state.get(f'gene_{g}', 0.0))
         return np.array(vec)
 
-    if use_all_timepoints:
-        return np.concatenate([parse_block(b) for b in blocks])
-    else:
-        return parse_block(blocks[-1])
+    return np.concatenate([parse_block(b) for b in blocks])
 
 
 def get_gene_order_from_data(train_data: List[Dict], test_data: List[Dict]) -> List[str]:
@@ -283,6 +337,11 @@ def get_gene_order_from_data(train_data: List[Dict], test_data: List[Dict]) -> L
             inp = item.get('input', '')
             all_genes.update(extract_genes_from_input(inp))
     return sorted(list(all_genes))
+
+
+def _should_save_split(save_predictions: str, split: str) -> bool:
+    """``all`` saves train+test prediction JSONs, ``test`` only test (train JSONs can be several GB), ``none`` neither."""
+    return save_predictions == "all" or (save_predictions == "test" and split == "test")
 
 
 def _resolve_predictor_types(predictors: List[str]) -> List[str]:
@@ -299,10 +358,14 @@ def run_cellfate_no_embeddings(
     predictor_types: List[str],
     task: str = "cellfate_allgenes",
     output_task_subdir: Optional[str] = None,
+    save_predictions: str = "test",
+    feature_set: str = "age_size_gene",
+    include_time: bool = False,
 ) -> Dict[str, Any]:
     """Run cellfate baseline with raw features (all genes), no embeddings.
 
-    ``task`` names jsonl files under datasets_path/train|test, e.g. cellfate_genes_train_seed42.jsonl.
+    ``task`` names jsonl files under datasets_path/train|test, e.g. cellfate_allgenes_train_seed42.jsonl.
+    Features concatenate every input time point (same window as Gemma).
     """
     def _load_data(load_task, seed=42):
         return load_data_for_task(load_task, seed=seed, base_dir=datasets_path)
@@ -324,8 +387,9 @@ def run_cellfate_no_embeddings(
         train_outputs = [item['output'] for item in train_data]
         test_outputs = [item['output'] for item in test_data]
 
-        train_X = np.vstack([extract_features_from_input(inp, gene_order) for inp in train_inputs])
-        test_X = np.vstack([extract_features_from_input(inp, gene_order) for inp in test_inputs])
+        train_X = np.vstack([extract_features_from_input(inp, gene_order, feature_set, include_time) for inp in train_inputs])
+        test_X = np.vstack([extract_features_from_input(inp, gene_order, feature_set, include_time) for inp in test_inputs])
+        print(f"  Feature matrix: train {train_X.shape}, test {test_X.shape}")
 
         unique_labels = sorted(list(set(train_outputs + test_outputs)))
         label_to_idx = {l: i for i, l in enumerate(unique_labels)}
@@ -388,6 +452,8 @@ def run_cellfate_no_embeddings(
                 ('train', train_pred_records, train_outputs, train_pred_str, train_pred, train_proba),
                 ('test', test_pred_records, test_outputs, test_pred_str, test_pred, test_proba),
             ]:
+                if not _should_save_split(save_predictions, split):
+                    continue
                 out_data = {
                     'task': task,
                     'task_type': 'classification',
@@ -407,7 +473,7 @@ def run_cellfate_no_embeddings(
                 if proba is not None:
                     out_data[f'{split}_proba'] = proba.tolist()
                 path = os.path.join(task_dir, f"{predictor_type}_{cache_key}_seed{seed}_{split}.json")
-                with open(path, 'w') as f:
+                with open(path, 'w', encoding='utf-8') as f:
                     json.dump(out_data, f, indent=2)
 
             # Compute metrics
@@ -434,10 +500,14 @@ def run_division_time_no_embeddings(
     predictor_types: List[str],
     task: str = "division_time_allgenes",
     output_task_subdir: Optional[str] = None,
+    save_predictions: str = "test",
+    feature_set: str = "age_size_gene",
+    include_time: bool = False,
 ) -> Dict[str, Any]:
     """Run division_time baseline with raw features (all genes), no embeddings.
 
-    ``task`` selects jsonl prefixes under datasets_path, e.g. division_time_genes_train_seed42.jsonl.
+    ``task`` selects jsonl prefixes under datasets_path, e.g. division_time_allgenes_train_seed42.jsonl.
+    Features concatenate every input time point (same window as Gemma).
     """
     all_seed_results = {pt: [] for pt in predictor_types}
 
@@ -451,8 +521,9 @@ def run_division_time_no_embeddings(
         gene_order = get_gene_order_from_data(train_data, test_data)
         print(f"  Seed {seed}: {len(gene_order)} genes, {len(train_data)} train, {len(test_data)} test")
 
-        train_X = np.vstack([extract_features_from_input(item['input'], gene_order) for item in train_data])
-        test_X = np.vstack([extract_features_from_input(item['input'], gene_order) for item in test_data])
+        train_X = np.vstack([extract_features_from_input(item['input'], gene_order, feature_set, include_time) for item in train_data])
+        test_X = np.vstack([extract_features_from_input(item['input'], gene_order, feature_set, include_time) for item in test_data])
+        print(f"  Feature matrix: train {train_X.shape}, test {test_X.shape}")
         train_y = np.array([float(item['output']) for item in train_data])
         test_y = np.array([float(item['output']) for item in test_data])
 
@@ -483,9 +554,11 @@ def run_division_time_no_embeddings(
                     **_apply_xgb_device_params({}, _get_xgb_device_mode()),
                 )
 
-            model.fit(train_X_scaled, train_y)
-            train_pred = model.predict(train_X_scaled)
-            test_pred = model.predict(test_X_scaled)
+            # Match baseline_embeddings (use_target_scaling=True): fit on standardized targets, then invert.
+            y_scaler = StandardScaler()
+            model.fit(train_X_scaled, y_scaler.fit_transform(train_y.reshape(-1, 1)).ravel())
+            train_pred = y_scaler.inverse_transform(model.predict(train_X_scaled).reshape(-1, 1)).ravel()
+            test_pred = y_scaler.inverse_transform(model.predict(test_X_scaled).reshape(-1, 1)).ravel()
 
             # Match baseline_embeddings: nonnegative integer, clip to [0, 100]
             train_pred = np.clip(np.round(np.maximum(train_pred, 0.0)), 0.0, 100.0)
@@ -508,6 +581,8 @@ def run_division_time_no_embeddings(
                 ('train', train_records, train_y, train_pred),
                 ('test', test_records, test_y, test_pred),
             ]:
+                if not _should_save_split(save_predictions, split):
+                    continue
                 out_data = {
                     'task': task,
                     'task_type': 'regression',
@@ -521,7 +596,7 @@ def run_division_time_no_embeddings(
                     f'{split}_y': y.tolist(),
                 }
                 path = os.path.join(task_dir, f"{predictor_type}_{cache_key}_seed{seed}_{split}.json")
-                with open(path, 'w') as f:
+                with open(path, 'w', encoding='utf-8') as f:
                     json.dump(out_data, f, indent=2)
 
             train_mse = float(mean_squared_error(train_y, train_pred))
@@ -718,6 +793,9 @@ def run_timeseries_no_embeddings(
     timeseries_model: str = "single",
     task: str = "timeseries_allgenes",
     output_task_subdir: Optional[str] = None,
+    save_predictions: str = "test",
+    feature_set: str = "age_size_gene",
+    include_time: bool = False,
 ) -> Dict[str, Any]:
     """Run timeseries baseline with raw features (all genes), no embeddings.
     timeseries_model: "single" = one multi-output model (fast), "separate" = one model per (feature, timepoint) pair.
@@ -737,8 +815,8 @@ def run_timeseries_no_embeddings(
         vec_dim = 3 + len(gene_order)
         print(f"  Seed {seed}: {len(gene_order)} genes, vec_dim={vec_dim}, {len(train_data)} train, {len(test_data)} test")
 
-        train_X = np.vstack([extract_features_from_input(item['input'], gene_order, use_all_timepoints=True) for item in train_data])
-        test_X = np.vstack([extract_features_from_input(item['input'], gene_order, use_all_timepoints=True) for item in test_data])
+        train_X = np.vstack([extract_features_from_input(item['input'], gene_order, feature_set, include_time) for item in train_data])
+        test_X = np.vstack([extract_features_from_input(item['input'], gene_order, feature_set, include_time) for item in test_data])
         train_y = np.vstack([parse_timeseries_output(item['output'], genes=gene_order) for item in train_data])
         test_y = np.vstack([parse_timeseries_output(item['output'], genes=gene_order) for item in test_data])
 
@@ -883,16 +961,20 @@ def run_timeseries_no_embeddings(
                     parts.append(f"Time_{t}: " + ", ".join(ps))
                 return " | ".join(parts)
 
+            # Text predictions are only needed for saved JSONs; building them for every training row is slow and
+            # memory-hungry, so skip splits that will not be written.
             train_pred_str = []
-            for i, inp in enumerate(train_inputs):
-                t_matches = re.findall(r'Time_(\d+)', inp)
-                last_t = int(t_matches[-1]) if t_matches else 0
-                train_pred_str.append(vec_to_output_str(train_pred[i], last_t))
+            if _should_save_split(save_predictions, 'train'):
+                for i, inp in enumerate(train_inputs):
+                    t_matches = re.findall(r'Time_(\d+)', inp)
+                    last_t = int(t_matches[-1]) if t_matches else 0
+                    train_pred_str.append(vec_to_output_str(train_pred[i], last_t))
             test_pred_str = []
-            for i, inp in enumerate(test_inputs):
-                t_matches = re.findall(r'Time_(\d+)', inp)
-                last_t = int(t_matches[-1]) if t_matches else 0
-                test_pred_str.append(vec_to_output_str(test_pred[i], last_t))
+            if _should_save_split(save_predictions, 'test'):
+                for i, inp in enumerate(test_inputs):
+                    t_matches = re.findall(r'Time_(\d+)', inp)
+                    last_t = int(t_matches[-1]) if t_matches else 0
+                    test_pred_str.append(vec_to_output_str(test_pred[i], last_t))
 
             train_records = [{'input': inp, 'gold_output': g, 'pred_output': p}
                             for inp, g, p in zip(train_inputs, train_outputs, train_pred_str)]
@@ -908,6 +990,8 @@ def run_timeseries_no_embeddings(
                 ('train', train_records, train_y, train_pred, train_pred_str),
                 ('test', test_records, test_y, test_pred, test_pred_str),
             ]:
+                if not _should_save_split(save_predictions, split):
+                    continue
                 out_data = {
                     'task': task,
                     'task_type': 'regression',
@@ -921,7 +1005,7 @@ def run_timeseries_no_embeddings(
                     f'{split}_y': y.tolist(),
                 }
                 path = os.path.join(task_dir, f"{predictor_type}_{cache_key}_seed{seed}_{split}.json")
-                with open(path, 'w') as f:
+                with open(path, 'w', encoding='utf-8') as f:
                     json.dump(out_data, f, indent=2)
 
             all_seed_results[predictor_type].append(
@@ -1337,15 +1421,22 @@ def build_and_save_summary(
 
 def main():
     parser = argparse.ArgumentParser(description='ML baseline (no embeddings) for cellfate, division_time, timeseries with all genes')
-    parser.add_argument('--datasets_path', type=str, default='data/datasets',
-                        help='Path to datasets (default: data/datasets)')
-    parser.add_argument('--output_dir', type=str, default='baseline_results',
-                        help='Output directory (default: baseline_results)')
-    parser.add_argument('--task', type=str, nargs='+', default='all',
+    parser.add_argument('--datasets_path', type=str, default=DEFAULT_DATASETS_PATH,
+                        help=f'Folder containing train/ and test/ jsonl files (default: {DEFAULT_DATASETS_PATH})')
+    parser.add_argument('--output_dir', type=str, default=DEFAULT_OUTPUT_DIR,
+                        help=f'Output directory (default: {DEFAULT_OUTPUT_DIR})')
+    parser.add_argument('--task', type=str, nargs='+', default=['all'],
                         choices=['cellfate_allgenes', 'division_time_allgenes', 'timeseries_allgenes', 'all'],
                         help='Task(s) to run (default: all)')
-    parser.add_argument('--data_folder', type=str, default='data/raw',
-                        help='Raw data folder for dataset generation (default: data/raw)')
+    parser.add_argument('--features', type=str, default='age_size_gene', choices=list(FEATURE_SET_PREFIX),
+                        help='Input features per time point: age_size_gene (default), '
+                             'size_gene (no age) or gene (genes only), matching the heatmap feature-ablation columns.')
+    parser.add_argument('--time_index', action='store_true',
+                        help='Also include the absolute Time_t index of each input time point as a feature '
+                             '(off by default). Results go to *_time folders.')
+    parser.add_argument('--save_predictions', type=str, default='test', choices=['all', 'test', 'none'],
+                        help='Which per-seed prediction JSONs to write (default: test; "all" also writes the large train JSONs, '
+                             'which --regenerate_timeseries_no_embeddings_summary needs).')
     parser.add_argument('--seed_start', type=int, default=42)
     parser.add_argument('--n_seeds', type=int, default=5)
     parser.add_argument('--timeseries_model', type=str, default='single', choices=['single', 'separate'],
@@ -1356,13 +1447,7 @@ def main():
         nargs='+',
         default=['linear', 'mlp_small'],
         choices=['linear', 'mlp_small', 'xgboost'],
-        help='Predictor(s) to run (e.g. linear mlp_small, or xgboost alone).',
-    )
-    parser.add_argument(
-        '--gpu',
-        type=str,
-        default='0',
-        help='GPU selector for XGBoost: index, GPU-UUID, or MIG-UUID (via CUDA_VISIBLE_DEVICES).',
+        help='Predictor(s) to run (default: linear mlp_small; xgboost runs on CPU if installed).',
     )
     parser.add_argument(
         '--regenerate_timeseries_no_embeddings_summary',
@@ -1376,22 +1461,32 @@ def main():
         print("Done (--regenerate_timeseries_no_embeddings_summary).")
         return
 
-    if load_data_for_task is None or parse_timeseries_output is None:
-        raise RuntimeError(
-            "Training mode requires baseline_embeddings dependencies. "
-            "Install required packages (e.g., transformers) or run with "
-            "--regenerate_timeseries_no_embeddings_summary."
-        )
-
-    # Ensure CUDA_VISIBLE_DEVICES matches the parsed GPU argument
-    gpu_selector = str(args.gpu).strip() or "0"
-    os.environ["CUDA_VISIBLE_DEVICES"] = gpu_selector
-    print(f"Using GPU selector '{gpu_selector}' (CUDA_VISIBLE_DEVICES={gpu_selector})")
-
     seeds = [args.seed_start + i for i in range(args.n_seeds)]
     predictor_types = _resolve_predictor_types(args.predictors)
-    output_dir = args.output_dir
+    datasets_path = os.path.abspath(args.datasets_path)
+    output_dir = os.path.abspath(args.output_dir)
     tasks = ['cellfate_allgenes', 'division_time_allgenes', 'timeseries_allgenes'] if 'all' in args.task else args.task
+
+    print(f"Datasets: {datasets_path}")
+    print(f"Output:   {output_dir}")
+    print(f"Tasks: {tasks} | seeds: {seeds} | predictors: {predictor_types} | features: {args.features} | "
+          f"time index: {args.time_index}")
+    # Non-default feature sets get their own folder so ablation runs never overwrite the main results.
+    feat_suffix = "" if args.features == "age_size_gene" else f"_{args.features}"
+    include_time = args.time_index
+    feat_suffix += "_time" if include_time else ""
+
+    # Fail early with a clear message if any dataset file is missing.
+    missing = [
+        os.path.join(datasets_path, split, f"{task}_{split}_seed{seed}.jsonl")
+        for task in tasks for seed in seeds for split in ("train", "test")
+        if not os.path.isfile(os.path.join(datasets_path, split, f"{task}_{split}_seed{seed}.jsonl"))
+    ]
+    if missing:
+        print("Missing dataset files:")
+        for path in missing:
+            print(f"  {path}")
+        sys.exit(1)
 
     os.makedirs(output_dir, exist_ok=True)
 
@@ -1401,18 +1496,31 @@ def main():
         print(f"{'='*80}")
 
         if task == 'cellfate_allgenes':
-            results = run_cellfate_no_embeddings(args.datasets_path, output_dir, seeds, predictor_types=predictor_types)
-            build_and_save_summary('cellfate_allgenes', 'CELLFATE ALL GENES', results, output_dir, task_type='classification')
+            subdir = f"cellfate_allgenes_no_embeddings{feat_suffix}"
+            results = run_cellfate_no_embeddings(
+                datasets_path, output_dir, seeds, predictor_types=predictor_types, output_task_subdir=subdir,
+                save_predictions=args.save_predictions, feature_set=args.features, include_time=include_time)
+            build_and_save_summary('cellfate_allgenes', 'CELLFATE ALL GENES', results, output_dir,
+                                   task_type='classification', output_task_subdir=subdir)
         elif task == 'division_time_allgenes':
-            results = run_division_time_no_embeddings(args.datasets_path, output_dir, seeds, predictor_types=predictor_types)
-            build_and_save_summary('division_time_allgenes', 'DIVISION_TIME ALL GENES', results, output_dir, task_type='regression')
+            subdir = f"division_time_allgenes_no_embeddings{feat_suffix}"
+            results = run_division_time_no_embeddings(
+                datasets_path, output_dir, seeds, predictor_types=predictor_types, output_task_subdir=subdir,
+                save_predictions=args.save_predictions, feature_set=args.features, include_time=include_time)
+            build_and_save_summary('division_time_allgenes', 'DIVISION_TIME ALL GENES', results, output_dir,
+                                   task_type='regression', output_task_subdir=subdir)
         elif task == 'timeseries_allgenes':
-            results = run_timeseries_no_embeddings(args.datasets_path, output_dir, seeds, predictor_types=predictor_types, timeseries_model=args.timeseries_model)
-            build_and_save_summary('timeseries_allgenes', 'TIMESERIES ALL GENES', results, output_dir, task_type='regression')
+            subdir = f"timeseries_allgenes_no_embeddings{feat_suffix}"
+            results = run_timeseries_no_embeddings(
+                datasets_path, output_dir, seeds, predictor_types=predictor_types,
+                timeseries_model=args.timeseries_model, output_task_subdir=subdir,
+                save_predictions=args.save_predictions, feature_set=args.features, include_time=include_time)
+            build_and_save_summary('timeseries_allgenes', 'TIMESERIES ALL GENES', results, output_dir,
+                                   task_type='regression', output_task_subdir=subdir)
 
     print(f"\n{'='*80}")
     print("ML baseline (no embeddings) complete!")
-    print(f"Results saved to {output_dir}/")
+    print(f"Results saved to {output_dir}")
     print(f"{'='*80}")
 
 

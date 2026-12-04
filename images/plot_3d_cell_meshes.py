@@ -1,7 +1,15 @@
 """
-Generate interactive 3D plots: RawMemb (volume) or SegCell (cell meshes) time series.
-- RawMemb: 3D volume rendering of raw membrane intensity with time slider.
-- SegCell: Marching-cubes meshes per cell with time slider.
+Purpose:
+    Interactive Plotly 3D views of the CMOS volumes over time, used to illustrate the data in Fig. 1b.
+    - ``--mode rawmemb``: volume rendering of the raw membrane intensity with a time slider.
+    - ``--mode segmentation``: marching-cubes meshes of the segmented cells with a time slider.
+
+Input:
+    - ``RawMemb/`` and ``SegCell/`` NIfTI volumes in this script's folder (``images/``) or in ``--images-dir`` /
+      ``$CELLDEV_IMAGES_DIR``; CLI ``--max-time``, ``--downscale``, ``--isosurface-pct``, ``--output-dir``.
+
+Output:
+    - HTML files (default ``images/3d_mesh_timepoints/``). Not part of the model pipeline.
 """
 
 import numpy as np
@@ -17,10 +25,19 @@ except ImportError:
 import plotly.graph_objects as go
 import os
 
-# Configuration (aligned with extract_cell_slices.py)
-BASE_DIR = Path(__file__).resolve().parent
-SEGCELL_DIR = BASE_DIR / "SegCell"
-RAWMEMB_DIR = BASE_DIR / "RawMemb"
+# Configuration (aligned with extract_cell_slices.py): folder holding RawMemb/ and SegCell/. Defaults to this
+# script's folder (images/); override with --images-dir or the CELLDEV_IMAGES_DIR environment variable.
+IMAGES_DIR_ENV = "CELLDEV_IMAGES_DIR"
+
+
+def _set_base_dir(base_dir) -> None:
+    global BASE_DIR, SEGCELL_DIR, RAWMEMB_DIR
+    BASE_DIR = Path(base_dir).resolve()
+    SEGCELL_DIR = BASE_DIR / "SegCell"
+    RAWMEMB_DIR = BASE_DIR / "RawMemb"
+
+
+_set_base_dir(os.environ.get(IMAGES_DIR_ENV) or Path(__file__).resolve().parent)
 
 # Fixed colormap for cells (same seed as extract_cell_slices)
 MAX_LABELS = 1400
@@ -180,7 +197,11 @@ def main():
     parser.add_argument("--output-dir", type=str, default=None, help="Output folder")
     parser.add_argument("--isosurface-pct", type=float, default=15,
                         help="For rawmemb: percentile of positive voxels for isosurface level (default 15)")
+    parser.add_argument("--images-dir", type=str, default=None,
+                        help="Folder with RawMemb/ and SegCell/ (default: $CELLDEV_IMAGES_DIR or this script's folder)")
     args = parser.parse_args()
+    if args.images_dir:
+        _set_base_dir(args.images_dir)
 
     downscale_factor = (args.downscale,) * 3
     source = "rawmemb" if args.mode == "rawmemb" else "segcell"

@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
 """
 Purpose:
-    Restrict supervised gene subsets to increasing counts while holding splits fixed to profile accuracy scaling laws.
+    Cell fate accuracy versus gene-panel size (Methods, "Feature ablations"). Keeps age, volume and surface area and
+    serializes only a random subset of genes; five random subsets are drawn for each panel size of
+    2, 4, 6, 8, 10, 20, 40, 60, 80, 100, 200 and 400 genes, all evaluated on the fate-stratified split of one seed
+    (default 42). Embeddings and linear / MLP heads follow ``baseline_embeddings.py``. The 412-gene point is the main
+    ``cellfate_allgenes`` result and is not rerun here.
+
+Used in the paper:
+    Fig. 3f.
 
 Input:
-    - CLI ``--data_folder``, ``--base_dir`` default ``varying_genes``, ``--input_length``, ``--split_seed``, iterable gene-count presets exposed via argparse lists.
+    - CLI ``--data_folder`` (default ``data/raw``), ``--base_dir`` (default ``varying_genes``), ``--input_length``
+      (default 5), ``--split_seed`` (default 42), ``--force-recompute``, ``--summary-only``, ``--gpu``.
+      Panel sizes and the number of subsets (5) are fixed in ``main()``.
 
 Output:
-    - ``summary.json`` under ``base_dir`` capturing metrics arrays ingested by ``plot_cellfate_varying_genes.py``.
+    - Per-subset datasets and results under ``base_dir``, and ``<base_dir>/summary.json`` read by
+      ``plot_cellfate_varying_genes.py``.
 """
 
 import os
@@ -107,8 +117,6 @@ def save_cellfate_data_with_gene_subset(
                 
             time_points = sorted(cell_time_data.keys(), key=int)
             
-            # Filter out time points <= 10 (alignment issue with unborn data)
-            time_points = [tp for tp in time_points if int(tp) > 10]
             
             if len(time_points) < processor.input_length:
                 continue
@@ -575,7 +583,8 @@ def main():
     args = parser.parse_args()
     
     # Gene counts to test
-    gene_counts = [100, 200, 400]
+    # 412 (all genes) is taken from the main cellfate_allgenes result, so it is not re-run here.
+    gene_counts = [2, 4, 6, 8, 10, 20, 40, 60, 80, 100, 200, 400]
     num_samplings = 5
     
     print("="*80)

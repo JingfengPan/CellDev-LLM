@@ -3,6 +3,10 @@
 Purpose:
     Compare division-time MAE/Pearson metrics across gene/size feature bundles using averaged JSON summaries plus baseline embeddings results.
 
+Used in the paper:
+    Fig. 4c (``division_time_feature_ablation_mlp_small.png``) and Fig. 4d
+    (``feature_vs_division_prediction_scatter.png``). ``predicted_vs_ground_truth_mlp_small.png`` is a diagnostic only.
+
 Input:
     - CLI ``--ablation_dir``, ``--baseline_dir``, repeated ``--seeds``, plotting ``--output_dir``, scatter ``--correlation_seed``.
 
@@ -40,7 +44,10 @@ LEGEND_FONT_SIZE_SMALL = 16
 PLOT_COMBINATIONS = [
     ("gene", ["genes"]),
     ("size + gene", ["volume_surface_genes"]),
+    ("age + size + gene", ["age_volume_surface_genes"]),
 ]
+FULL_FEATURE_KEY = "age_volume_surface_genes"
+
 
 
 def get_division_time_baseline_task_dir(baseline_dir: str) -> Optional[str]:
@@ -56,11 +63,21 @@ def get_division_time_baseline_task_dir(baseline_dir: str) -> Optional[str]:
 
 
 def find_baseline_prediction_file(task_dir: str, predictor_type: str, seed: int, split: str) -> Optional[str]:
-    """Find baseline prediction file with task-specific name infix."""
+    """Find baseline prediction file with task-specific name infix.
+
+    Prefers the exact name written by ``baseline_embeddings.py`` (``{predictor}_{task}_seed{seed}_{split}.json``);
+    otherwise falls back to a glob and warns when it is ambiguous.
+    """
+    task = os.path.basename(os.path.normpath(task_dir))
+    exact = os.path.join(task_dir, f"{predictor_type}_{task}_seed{seed}_{split}.json")
+    if os.path.isfile(exact):
+        return exact
     pattern = os.path.join(task_dir, f"{predictor_type}_*seed{seed}_{split}.json")
     matches = sorted(glob.glob(pattern))
     if not matches:
         return None
+    if len(matches) > 1:
+        print(f"Warning: {len(matches)} files match {pattern}; using {os.path.basename(matches[0])}")
     return matches[0]
 
 
@@ -416,8 +433,10 @@ def plot_performance_metrics(
         test_mae_vals.append(metrics.get('test_mae', 0))
         test_pearson_vals.append(metrics.get('test_pearson_r', 0))
 
-    # 3rd required combination is baseline all features
-    if baseline:
+    # Fallback only: older ablation runs without the full-feature bundle use the baseline value
+    # (different split and heads, so not directly comparable).
+    if FULL_FEATURE_KEY not in ablation_results and baseline:
+        print("Warning: ablation summary has no age_volume_surface_genes; using baseline for the full-feature bar")
         dataset_names.append("age + size + gene")
         test_mae_vals.append(baseline.get('test_mae', 0))
         test_pearson_vals.append(baseline.get('test_pearson_r', 0))
@@ -437,7 +456,7 @@ def plot_performance_metrics(
     ax.set_ylabel('Mean absolute error')
     ax.set_xticks(x_pos)
     ax.set_xticklabels(dataset_names, rotation=25, ha='right')
-    ax.set_ylim([5, 7.2])
+    ax.set_ylim([min(5.0, min(test_mae_vals) * 0.95), max(7.2, max(test_mae_vals) * 1.03)])
     ax.grid(True, alpha=0.3, axis='y')
     ax.plot(x_pos, test_mae_vals, color='midnightblue', marker='o', linewidth=2.0, markersize=7)
     for bar, val in zip(bars, test_mae_vals):
@@ -451,7 +470,7 @@ def plot_performance_metrics(
     ax.set_ylabel('Mean correlation coefficient')
     ax.set_xticks(x_pos)
     ax.set_xticklabels(dataset_names, rotation=25, ha='right')
-    ax.set_ylim([0.7, 0.85])
+    ax.set_ylim([min(0.7, min(test_pearson_vals) - 0.02), max(0.85, max(test_pearson_vals) + 0.01)])
     ax.grid(True, alpha=0.3, axis='y')
     ax.plot(x_pos, test_pearson_vals, color='darkgreen', marker='o', linewidth=2.0, markersize=7)
     for bar, val in zip(bars, test_pearson_vals):
@@ -489,7 +508,7 @@ def plot_predicted_vs_ground_truth_comparison(
     plot_entries = [
         ("gene", "gene", ablation_data.get("genes") or ablation_data.get("no_volume_surface_age")),
         ("gene + size", "size + gene", ablation_data.get("volume_surface_genes") or ablation_data.get("no_age")),
-        ("gene + size + age", "age + size + gene", baseline_data),
+        ("gene + size + age", "age + size + gene", ablation_data.get(FULL_FEATURE_KEY) or baseline_data),
     ]
 
     valid_entries = [
@@ -549,7 +568,7 @@ def plot_predicted_vs_ground_truth_comparison(
     fig.text(
         _x_label,
         _y_c,
-        "Time to cell division\nin prediction",
+        "Time to cell division\n(predicted)",
         rotation=90,
         va="center",
         ha="center",
@@ -557,7 +576,7 @@ def plot_predicted_vs_ground_truth_comparison(
     )
     # Shared x-axis title: y in figure coords — higher y pulls it closer to the panels (less blank gap)
     fig.supxlabel(
-        'Time to cell division\nin reality',
+        'Time to cell division\n(ground truth)',
         fontsize=PLOT_FONT_SIZE
     )
     plt.savefig(output_path, dpi=300, bbox_inches='tight')
@@ -571,7 +590,7 @@ def plot_feature_vs_division_and_prediction_scatter(
     output_path: str
 ):
     """Plot a combined 2x3 grid:
-    row 1 = Time to cell division in reality, row 2 = Time to cell division in prediction.
+    row 1 = ground-truth time to cell division, row 2 = predicted time to cell division.
     """
     if not baseline_data_division or 'division_time' not in baseline_data_division:
         print("Warning: No baseline division-time data available for combined scatterplot")
@@ -620,7 +639,8 @@ def plot_feature_vs_division_and_prediction_scatter(
                             prop={'size': LEGEND_FONT_SIZE_SMALL},
                         )
                         ax.text(
-                            0.97, 0.83, f'$r$ = {corr:.3f}\n$p$ = {p_value:.2e}',
+                            # Window-level p-values are omitted: overlapping windows of one cell are not independent.
+                            0.97, 0.83, f'$r$ = {corr:.3f}',
                             transform=ax.transAxes, fontsize=16, ha='right', va='top',
                             bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5)
                         )
@@ -643,7 +663,7 @@ def plot_feature_vs_division_and_prediction_scatter(
     fig.text(
         _x_label,
         _row_vertical_center(0),
-        "Time to cell division\nin reality",
+        "Time to cell division\n(ground truth)",
         rotation=90,
         va="center",
         ha="center",
@@ -652,7 +672,7 @@ def plot_feature_vs_division_and_prediction_scatter(
     fig.text(
         _x_label,
         _row_vertical_center(1),
-        "Time to cell division\nin prediction",
+        "Time to cell division\n(predicted)",
         rotation=90,
         va="center",
         ha="center",

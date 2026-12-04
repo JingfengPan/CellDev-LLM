@@ -5,6 +5,12 @@ Purpose:
     predictions per task folder, compute classification/regression metrics, optionally rebuild comparison tables,
     and render matplotlib diagnostics (confusions, distributions, timeseries panels, etc.).
 
+Used in the paper:
+    Aggregates the embedding results (mean +/- s.d. over seeds 42-46) into ``comparison_summary.txt`` (Fig. 2b and
+    metrics quoted in the text, including macro scores and the stage-wise fate accuracy of Supplementary Table 2), and
+    draws the predicted vs ground-truth class counts (Fig. 3c), the division-time histogram and scatter (Fig. 4b,
+    ``distribution_{hist,scatter}_mlp_small_mean.png``) and the time-series scatter grid (Fig. 5c).
+
 Input:
     - CLI: ``--results_dir`` (zero or more roots; default ``baseline_results``); ``--task`` optional multi-select from
       ``CLI_TASK_CHOICES`` (supports ``*_image_allgenes`` aliases); ``--replot_only`` to refresh plots without rewriting summaries.
@@ -16,6 +22,12 @@ Output:
 import os
 import json
 import numpy as np
+
+def italic_gene_label(gene) -> str:
+    """'Gene dpy-30' with the gene name in italics and a real hyphen (no math-mode minus)."""
+    parts = [p.replace("_", r"\_") for p in str(gene).split("-")]
+    return "Gene " + "-".join(rf"$\it{{{p}}}$" for p in parts if p != "")
+
 from typing import Dict, List, Any, Tuple, Optional
 import argparse
 import re
@@ -64,6 +76,9 @@ except Exception:
         return sorted(genes)
 
 # Data task names (for loading datasets): baseline uses *_allgenes and *_image_allgenes.
+# Number of train/test seeds each reported value should average (seeds 42-46).
+EXPECTED_N_SEEDS = 5
+
 DATA_TASK_CELLFATE_IMAGE = 'cellfate_image_allgenes'
 DATA_TASK_DIVISION_TIME_IMAGE = 'division_time_image_allgenes'
 DATA_TASK_TIMESERIES_IMAGE = 'timeseries_image_allgenes'
@@ -567,9 +582,9 @@ def plot_prediction_distributions(pred_data: Dict[str, Any], task: str, task_dir
         x_pos = np.arange(len(classes))
         width = 0.35
         ax.bar(x_pos - width/2, test_pred_counts, width, label='Prediction', alpha=0.7)
-        ax.bar(x_pos + width/2, test_y_counts, width, label='Reality', alpha=0.7)
+        ax.bar(x_pos + width/2, test_y_counts, width, label='Ground truth', alpha=0.7)
         ax.set_xlabel('Cell fate')
-        ax.set_ylabel('Cell count')
+        ax.set_ylabel('Window count')
         ax.set_xticks(x_pos)
         ax.set_xticklabels(classes, rotation=45, ha='right')
         ax.legend(loc='upper left')
@@ -602,9 +617,9 @@ def plot_prediction_distributions(pred_data: Dict[str, Any], task: str, task_dir
 
             fig, ax = plt.subplots(1, 1, figsize=DIV_TS_FIGSIZE_SQUARE)
             ax.hist(test_pred, bins=bins, alpha=0.6, label='Prediction', density=True, color='orange')
-            ax.hist(test_y, bins=bins, alpha=0.6, label='Reality', density=True, color='blue')
+            ax.hist(test_y, bins=bins, alpha=0.6, label='Ground truth', density=True, color='blue')
             ax.set_xlabel('Time to cell division')
-            ax.set_ylabel('Probability')
+            ax.set_ylabel('Probability density')
             ax.legend()
             ax.grid(True, alpha=0.3)
             ax.set_box_aspect(1)
@@ -617,8 +632,8 @@ def plot_prediction_distributions(pred_data: Dict[str, Any], task: str, task_dir
             fig, ax = plt.subplots(1, 1, figsize=DIV_TS_FIGSIZE_SQUARE)
             ax.scatter(test_y, test_pred, alpha=0.5, s=10)
             ax.plot([value_min, value_max], [value_min, value_max], 'r--', lw=2)
-            ax.set_xlabel('Time to cell division\nin reality')
-            ax.set_ylabel('Time to cell division\nin prediction')
+            ax.set_xlabel('Time to cell division\n(ground truth)')
+            ax.set_ylabel('Time to cell division\n(predicted)')
             ax.grid(True, alpha=0.3)
             ax.set_aspect('equal', adjustable='box')
             ax.set_box_aspect(1)
@@ -681,8 +696,7 @@ def plot_prediction_distributions(pred_data: Dict[str, Any], task: str, task_dir
             for gene_name in selected_gene_names:
                 if gene_name in genes_ts_dist:
                     gene_idx = 3 + genes_ts_dist.index(gene_name)
-                    gene_math = str(gene_name).replace('_', r'\_')
-                    selected_features.append((gene_idx, rf'Gene $\it{{{gene_math}}}$'))
+                    selected_features.append((gene_idx, italic_gene_label(gene_name)))
 
             num_features = len(selected_features)
             num_timepoints = available_timepoints
@@ -741,7 +755,7 @@ def plot_prediction_distributions(pred_data: Dict[str, Any], task: str, task_dir
                         y_top = max(y_top, 1e-12)
                         if _show_legend:
                             hist_ax.hist(p_f, bins=bins, alpha=0.6, label=f'{tp_label} prediction', density=True, color='orange')
-                            hist_ax.hist(y_f, bins=bins, alpha=0.6, label='Reality', density=True, color='blue')
+                            hist_ax.hist(y_f, bins=bins, alpha=0.6, label='Ground truth', density=True, color='blue')
                         else:
                             hist_ax.hist(p_f, bins=bins, alpha=0.6, density=True, color='orange')
                             hist_ax.hist(y_f, bins=bins, alpha=0.6, density=True, color='blue')
@@ -754,7 +768,7 @@ def plot_prediction_distributions(pred_data: Dict[str, Any], task: str, task_dir
                     else:
                         hist_ax.set_xlabel('')
                     if col_idx == 0:
-                        hist_ax.set_ylabel(f'{tp_label} probability', fontsize=TS_DIST_FONT)
+                        hist_ax.set_ylabel(f'${tp_label}$ density', fontsize=TS_DIST_FONT)
                     else:
                         hist_ax.set_ylabel('')
                     if _show_legend:
@@ -786,11 +800,11 @@ def plot_prediction_distributions(pred_data: Dict[str, Any], task: str, task_dir
                     if tp_idx == 0:
                         scatter_ax.set_title(f'{feature_name}', fontsize=TS_DIST_FONT)
                     if tp_idx == num_timepoints - 1:
-                        scatter_ax.set_xlabel('Reality', fontsize=TS_DIST_FONT)
+                        scatter_ax.set_xlabel('Ground truth', fontsize=TS_DIST_FONT)
                     else:
                         scatter_ax.set_xlabel('')
                     if col_idx == 0:
-                        scatter_ax.set_ylabel('Prediction', fontsize=TS_DIST_FONT)
+                        scatter_ax.set_ylabel(f'${tp_label}$\nPrediction', fontsize=TS_DIST_FONT)
                     else:
                         scatter_ax.set_ylabel('')
                     scatter_ax.tick_params(axis='both', labelsize=TS_DIST_TICK)
@@ -1104,14 +1118,20 @@ def load_predictions_from_task_folders(results_dir: str = "baseline_results") ->
                             metrics['train_y_std_per_feature'] = merged_data['train_y_std_per_feature']
                             metrics['test_y_std_per_feature'] = merged_data['test_y_std_per_feature']
                     
+                    metrics['seed'] = seed
                     all_seed_metrics.append(metrics)
                 except Exception as e:
                     print(f"  Warning: Could not compute metrics for {task}/{predictor_type} seed {seed}: {e}")
                     continue
-            
+
             # Aggregate metrics across seeds (mean ± std)
             if len(all_seed_metrics) == 0:
                 continue
+            # Reported values are meant to average 5 seeds; make any shortfall impossible to miss.
+            seeds_used = [m['seed'] for m in all_seed_metrics]
+            if len(seeds_used) < EXPECTED_N_SEEDS:
+                print(f"  WARNING: {task}/{predictor_type} ({pooling}) averages only {len(seeds_used)} seed(s) "
+                      f"{seeds_used} (expected {EXPECTED_N_SEEDS}); check for missing or failed seeds.")
             
             # Get task_type from first seed's metrics
             task_type = all_seed_metrics[0].get('task_type') if all_seed_metrics else None

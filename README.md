@@ -1,157 +1,207 @@
-# virtual_cell
+# CellDev-LLM
 
-Computational pipeline for predicting **embryonic cell development** from lineage-aligned dynamics and imaging. The codebase trains and evaluates models on three supervised targets:
+Code for *CellDev-LLM: A Multimodal Large Language Model Framework for Predicting Cellular Dynamics during
+Caenorhabditis elegans Embryogenesis*.
 
-| Task | Goal |
-|------|------|
-| **Cell fate** | Classify terminally differentiated fate categories from gene expression and morphology cues (optionally with microscopy slices). |
-| **Division time** | Predict remaining division-index steps until division stops (integer outcome). |
-| **Timeseries** | Forecast future gene-expression–style state vectors over rolling windows from past observations. |
+CellDev-LLM serializes a short window of a cell's history (volume, surface area, age and reporter-based gene
+expression) as text, optionally adds a 2D image slice of the cell from the last input time point, extracts frozen
+embeddings from Gemma 3 4B (`gemma-3-4b-it`, masked mean pooling over the final-layer hidden states) and trains
+lightweight predictors on them: a linear model (logistic or ridge regression) or a one-hidden-layer MLP (64 units).
+Conventional baselines train the same two predictors directly on the concatenated measurements of the same windows.
 
-Models fall into three families: **frozen Gemma 3 multimodal embeddings + sklearn heads**, **tabular ML without embeddings** (linear / small MLP / optional XGBoost), and **instruction-tuned Gemma (LoRA)** for generative evaluation. Scripts share a common split convention (`train/` and `test/` JSONL files keyed by task and random seed).
+All experiments use one wild-type embryo from the CMOS database (sample `WT_Sample1`, 255 time points) and five
+cell-level train–test splits (seeds 42–46). Unless stated otherwise, windows have L<sub>in</sub> = L<sub>out</sub> = 5
+time points.
 
----
+| Task | Input → target | Dataset prefix |
+|------|----------------|----------------|
+| **Cell fate prediction** | 5 time points → terminal fate (7 classes: germline, skin, muscle, intestine, pharynx, death, neuron) | `cellfate_*` |
+| **Cell division prediction** | 5 time points → time points until the cell's next division | `division_time_*` |
+| **Time-series prediction** | 5 time points → all 415 features (volume, surface area, age, 412 genes) of the next 5 time points | `timeseries_*` |
 
-## Top-level folders
+## Data
 
-| Path | Role |
-|------|------|
-| **`data/`** | All training and evaluation corpora (see [Data layout](#data-layout)). |
-| **`gemma3_4b/`** | Local Hugging Face snapshot of Gemma 3 (4B) used for embeddings and fine-tuning; populated by `gemma3_4b/download_gemma3.py` or your own copy. |
-| **`images/`** | NIfTI volumes, extracted 2D cell slices (`cell_slices/`), ID–name maps, and visualization utilities. |
-| **`train/`** | Fine-tuned LoRA adapters and training artifacts per task and seed (`cellfate/`, `division_time/`, `timeseries/`, each with `seed*/model/`, metrics, predictions). |
-| **`baseline_results/`** | Default output for embedding and non-embedding baseline runs: per-task prediction JSON, `comparison_summary.txt`, embedding `.npz` caches, etc. |
-| **`plots/`** | Saved figures from plotting scripts (mirrors experiment names, e.g. `comparison_heatmaps/`, `varying_input_lengths/`). |
-| **`benchmark_experiments/`** | Structured benchmark outputs (e.g. rolling timeseries correlation JSON/PNGs; division-time lineage comparison tables). |
-
-### Experiment / ablation output directories
-
-These folders are produced by sweep and ablation drivers; each may contain `datasets/`, `results/`, per-seed summaries, and `summary.json` where applicable.
-
-| Path | Produced by |
-|------|----------------|
-| **`cellfate_feature_ablation/`** | `test_cellfate_feature_ablation.py` |
-| **`cellfate_gene_ablation/`** | `test_cellfate_gene_ablation.py` |
-| **`division_time_feature_ablation/`** | `test_division_time_feature_ablation.py` |
-| **`division_time_gene_ablation/`** | `test_division_time_gene_ablation.py` |
-| **`timeseries_feature_ablation/`** | `test_timeseries_feature_ablation.py` |
-| **`ml_feature_ablation_no_embeddings/`** | `run_ml_feature_ablation_no_embeddings.py` |
-| **`varying_genes/`** | `test_cellfate_varying_genes.py` |
-| **`varying_input_lengths/`** | `test_cellfate_division_varying_input.py` |
-| **`varying_window_sizes/`** | `test_timeseries_varying_window_sizes.py` (nested `input_*_output_*` sweeps) |
-| **`cellfate_image_seg_results/`** | `run_cellfate_image_seg_experiments.py` |
+All inputs come from the [CMOS database](https://bcc.ee.cityu.edu.hk/cmos/index.html) (Cellular Morphology of
+*C. elegans* Embryo, City University of Hong Kong): the per-embryo morphology and gene-expression tables
+(`data/raw/`, `data/additional/`) and the raw-membrane and segmentation volumes (`images/RawMemb/`, `images/SegCell/`).
+These files are not included in this repository; download them from CMOS and place them as listed under
+[Folder layout](#folder-layout). The processed data used in the paper are available from the corresponding authors
+upon reasonable request. Only the small parent → daughter table `data/lineage_tree_children.csv` is included.
+The Gemma 3 4B weights are downloaded by `download_gemma3_4b.py`.
 
 ---
 
-## Data layout
+## Folder layout
 
-Inside **`data/`**:
+Paths are relative to this folder (the repository root); every script is run from here.
 
 | Path | Contents |
 |------|----------|
-| **`raw/`** | Per-embryo **alive-cell** JSON dumps (e.g. `sample_*_alive.json`) used as the source for dataset generation and some benchmarks. |
-| **`datasets/`** | **Generated JSONL splits**: `train/{task}_train_seed{N}.jsonl` and `test/{task}_test_seed{N}.jsonl` for tasks such as `cellfate_allgenes`, `division_time_allgenes`, `timeseries_allgenes`, and image-augmented variants (`*_image_allgenes`). Produced by **`generate_dataset.py`**. |
-| **`instruct/`** | Instruction-formatted copies of those splits for Gemma fine-tuning/eval (**`prepare_instruct_texts.py`** → paths like `data/instruct/train/{task}_seed{N}_instruct.jsonl`). |
-| **`datasets_sample_transfer/`** | Optional splits for **cross-sample** embedding evaluation (**`test_embeddings_on_new_samples.py`**). |
-| **`lineage_tree_children.csv`** | Reference lineage relationships used in lineage-aware benchmarks where applicable. |
-
-Image tensors feeding multimodal rows live under **`images/cell_slices/`** (PNG crops indexed by timepoint and cell), aligned with paths referenced inside JSONL examples.
-
----
-
-## Python scripts (quick reference)
-
-Scripts live at the repo root unless noted. Many expose **`python script.py --help`** for CLI details.
-
-### Dataset preparation
-
-| Script | Purpose |
-|--------|---------|
-| **`generate_dataset.py`** | Build JSONL train/test files from `data/raw` for chosen tasks, sliding-window lengths, and optional slice paths. |
-
-### Embedding + classical heads (frozen Gemma backbone)
-
-| Script | Purpose |
-|--------|---------|
-| **`baseline_embeddings.py`** | Extract Gemma embeddings and train sklearn heads (linear / MLP / optional XGBoost); writes predictions and embedding caches under `--output_dir` (default `baseline_results`). |
-| **`evaluate_embeddings_results.py`** | Aggregate metrics, update comparison summaries, and regenerate diagnostic plots from saved prediction JSONs. |
-
-### ML without embeddings
-
-| Script | Purpose |
-|--------|---------|
-| **`run_ml_baseline_no_embeddings.py`** | Strong tabular baselines on engineered gene/size features for all-genes tasks. |
-| **`run_ml_feature_ablation_no_embeddings.py`** | Gene-only vs volume+surface+genes bundles across tasks into `ml_feature_ablation_no_embeddings/`. |
-
-### Instruction-tuned Gemma (LoRA)
-
-| Script | Purpose |
-|--------|---------|
-| **`prepare_instruct_texts.py`** | Convert canonical JSONL splits to instruct JSONL under `data/instruct/`. |
-| **`train_gemma_model.py`** | Fine-tune per-task LoRA weights; checkpoints under `train/<task>/seed*/`. |
-| **`evaluate_gemma_model.py`** | Evaluate saved adapters on instruct test splits and report task metrics. |
-
-### Segmentation-focused cell-fate experiments
-
-| Script | Purpose |
-|--------|---------|
-| **`run_cellfate_image_seg_experiments.py`** | Four segmentation-image protocol variants + JSON summaries. |
-| **`plot_cellfate_image_seg.py`** | Bar charts from those summary JSON files. |
-
-### Benchmarks & paper-style comparisons
-
-| Script | Purpose |
-|--------|---------|
-| **`timeseries_benchmark.py`** | Rolling-window correlation benchmark vs reference lineages; JSON + PNG outputs. |
-| **`single_timepoint_lineage_benchmark.py`** | Lightweight single-timepoint lineage rollout comparison. |
-| **`division_time_benchmark.py`** | Compare lineage formula baselines vs `division_time_allgenes` embedding predictions; writes JSON/CSV/PNGs under `benchmark_experiments/division_time_benchmark/`. |
-| **`plot_timeseries_paper_comparison_table.py`** | Table figure from timeseries benchmark JSON (e.g. peak correlation vs references). |
-
-### Ablations and sweeps (`test_*.py`)
-
-| Script | Purpose |
-|--------|---------|
-| **`test_cellfate_feature_ablation.py`** | Feature subsets for cell fate. |
-| **`test_cellfate_gene_ablation.py`** | Leave-one-gene-out for cell fate. |
-| **`test_cellfate_varying_genes.py`** | Accuracy vs number of genes. |
-| **`test_cellfate_division_varying_input.py`** | Fixed sweep of input lengths (1–10) for cell fate and/or division time. |
-| **`test_division_time_feature_ablation.py`** | Feature subsets for division time. |
-| **`test_division_time_gene_ablation.py`** | Leave-one-gene-out for division time. |
-| **`test_timeseries_feature_ablation.py`** | Timeseries input-feature ablations. |
-| **`test_timeseries_varying_window_sizes.py`** | Timeseries window/hyperparameter grid; `varying_window_sizes/summary.json`. |
-| **`test_embeddings_on_new_samples.py`** | Sample-holdout generalization with frozen embeddings + heads. |
-
-### Plotting utilities
-
-| Script | Purpose |
-|--------|---------|
-| **`plot_style.py`** | Shared matplotlib styling; imported by other plot scripts. |
-| **`generate_comparison_heatmaps_by_task.py`** | Model × feature heatmaps from merged summaries. |
-| **`plot_cellfate_feature_ablation.py`**, **`plot_division_time_feature_ablation.py`**, **`plot_timeseries_feature_ablation.py`** | Ablation bar / comparison plots from each experiment’s `summary.json` + `baseline_results`. |
-| **`plot_cellfate_varying_genes.py`**, **`plot_varying_input_lengths.py`**, **`plot_timeseries_varying_window_sizes.py`** | Sweep visualizations from each `summary.json`. |
-| **`plot_cellfate_perclass_table.py`**, **`plot_cellfate_confusion_matrix.py`** | Per-class table and confusion matrix from prediction JSONs. |
-| **`plot_timeseries_feature_trends.py`** | Gene / state “prediction vs truth” trajectories from timeseries prediction files. |
-
-### Image pipeline (`images/`)
-
-| Script | Purpose |
-|--------|---------|
-| **`images/extract_cell_slices.py`** | Raster 2D slices from RawMemb / SegCell NIfTI into `images/cell_slices/`. |
-| **`images/plot_3d_cell_meshes.py`** | Export Plotly HTML 3D views of membrane isosurfaces or cell meshes over time. |
-
-### Model bootstrap
-
-| Script | Purpose |
-|--------|---------|
-| **`gemma3_4b/download_gemma3.py`** | Download `unsloth/gemma-3-4b-it` into `gemma3_4b/` and verify load (edit `LOCAL_DIR` if you relocate weights). |
+| `data/raw/` | Raw CMOS expression tables and the per-cell alive JSON used by all experiments (`sample_1_alive.json`). |
+| `data/additional/` | CMOS name dictionary, lineage tables and per-embryo morphology tables used to build the JSON. |
+| `data/lineage_tree_children.csv` | Parent → daughter table used to define division times. |
+| `data/datasets/` | Generated splits: `train/{task}_train_seed{N}.jsonl`, `test/{task}_test_seed{N}.jsonl`. |
+| `images/` | CMOS `RawMemb/` and `SegCell/` NIfTI volumes, `name_dict.json`, extracted `cell_slices/`, and the image scripts. |
+| `gemma3_4b/` | Local copy of `gemma-3-4b-it` (from `download_gemma3_4b.py`). |
+| `baseline_results/` | Main results: per-task prediction JSON, embedding caches (`embeddings/mean/`) and `comparison_summary.txt`. |
+| `cellfate_feature_ablation/`, `division_time_feature_ablation/`, `timeseries_feature_ablation/` | Embedding feature ablations (gene only; size + gene). |
+| `ml_feature_ablation_no_embeddings/` | Conventional-baseline feature ablations. |
+| `varying_genes/` | Cell fate vs number of genes. |
+| `varying_input_lengths/` | Cell fate and division vs input length (1–10). |
+| `plots/` | Figure panels written by the plotting scripts. |
 
 ---
 
-## Suggested reading order
+## Reproducing the paper
 
-1. **`generate_dataset.py`** — how raw JSON becomes task JSONL.  
-2. **`baseline_embeddings.py`** — main frozen-embedding evaluation loop.  
-3. **`evaluate_embeddings_results.py`** — how metrics and `comparison_summary.txt` are produced.  
-4. **`train_gemma_model.py`** / **`evaluate_gemma_model.py`** — if you use generative Gemma evaluation.  
+### 1. Data preparation
 
-For questions about a specific flag or default path, prefer the module docstring at the top of each script and `python <script.py> --help`.
+```bash
+python build_lineage_tree.py        # data/additional/lineage_tree_{children,parent}.csv
+python create_json_alive.py         # json/sample_<N>_alive.json (N = 1..8)
+python create_json_unborn.py        # optional: full lifecycle JSON of Supplementary Table 1
+```
+
+Then copy `json/sample_1_alive.json` to `data/raw/` and `data/additional/lineage_tree_children.csv` to `data/`.
+`generate_dataset.py` reads every `*_alive.json` in `data/raw/`, so keep only sample 1 there.
+
+```bash
+python images/extract_cell_slices.py --label-mode unlabeled   # images/cell_slices/ (896 x 896 PNG + metadata.json)
+python download_gemma3_4b.py                                  # gemma3_4b/
+python generate_dataset.py --task all_allgenes                # text datasets, seeds 42-46
+python generate_dataset.py --task all_image                   # image datasets (slice paths per time point)
+```
+
+The image scripts read `RawMemb/`, `SegCell/` and `name_dict.json` from their own folder (`images/`). If the
+volumes are stored elsewhere, pass `--images-dir <folder>` (or set `CELLDEV_IMAGES_DIR`) to both image scripts, and
+`--image_base_dir <folder>/cell_slices` to `generate_dataset.py`.
+
+### 2. Main comparison (Fig. 2b, Figs. 3–5, Supplementary Table 2)
+
+```bash
+python baseline_embeddings.py --task all_allgenes                  # embedding + linear / MLP, text only
+python baseline_embeddings.py --task all_image --image-type all    # + raw-membrane or segmented slice
+python run_ml_baseline_no_embeddings.py                            # conventional baselines (age + size + gene)
+python run_ml_feature_ablation_no_embeddings.py                    # conventional baselines (gene; size + gene)
+python evaluate_embeddings_results.py                              # metrics, comparison_summary.txt, diagnostic plots
+```
+
+### 3. Ablations and sweeps
+
+```bash
+python test_cellfate_feature_ablation.py              # Fig. 3e, Fig. 2b
+python test_division_time_feature_ablation.py         # Fig. 4c, Fig. 2b
+python test_timeseries_feature_ablation.py            # Fig. 5b
+python test_cellfate_varying_genes.py                 # Fig. 3f (seed 42, 5 random gene subsets per size)
+python test_cellfate_division_varying_input.py --task both   # Figs. 3g and 4e
+```
+
+### 4. Figures
+
+```bash
+python generate_comparison_heatmaps_by_task.py        # Fig. 2b
+python plot_cellfate_perclass_table.py                # Fig. 3b
+python plot_cellfate_confusion_matrix.py              # Fig. 3d
+python plot_cellfate_feature_ablation.py              # Fig. 3e
+python plot_cellfate_varying_genes.py                 # Fig. 3f
+python plot_varying_input_lengths.py                  # Figs. 3g and 4e
+python plot_division_time_feature_ablation.py         # Figs. 4c and 4d
+python plot_timeseries_feature_ablation.py            # Fig. 5b
+python plot_timeseries_feature_trends.py --ranking_mode absolute --zero_mode include   # Fig. 5d
+```
+
+Embedding scripts take `--gpu` (index or UUID). Each script documents its inputs and outputs in its module
+docstring and `--help`.
+
+---
+
+## Figure and table map
+
+| Paper item | Produced by | Data from |
+|------------|-------------|-----------|
+| Fig. 1b (3D cell meshes, 2D slices) | `images/plot_3d_cell_meshes.py`, `images/extract_cell_slices.py` | CMOS volumes |
+| Fig. 2b (model comparison heatmaps) | `generate_comparison_heatmaps_by_task.py` | `baseline_results/comparison_summary.txt`, feature-ablation `summary.json` files |
+| Fig. 3b (per-class recall and AUROC) | `plot_cellfate_perclass_table.py` | embedding + MLP, segmented image, seed 42 |
+| Fig. 3c (predicted vs true class counts) | `evaluate_embeddings_results.py` | same predictions as Fig. 3b |
+| Fig. 3d (confusion matrix) | `plot_cellfate_confusion_matrix.py` | same predictions as Fig. 3b |
+| Fig. 3e (fate feature ablation) | `plot_cellfate_feature_ablation.py` | `cellfate_feature_ablation/`, `baseline_results/` |
+| Fig. 3f (number of genes) | `plot_cellfate_varying_genes.py` | `varying_genes/`, `baseline_results/` |
+| Fig. 3g, Fig. 4e (input length) | `plot_varying_input_lengths.py` | `varying_input_lengths/` |
+| Fig. 4b (predicted vs true division time) | `evaluate_embeddings_results.py` | `baseline_results/division_time_allgenes/` (MLP, seed 42) |
+| Fig. 4c, 4d (division feature ablation, feature dependence) | `plot_division_time_feature_ablation.py` | `division_time_feature_ablation/`, `baseline_results/` |
+| Fig. 5b (time-series feature ablation) | `plot_timeseries_feature_ablation.py` | `timeseries_feature_ablation/`, `baseline_results/` |
+| Fig. 5c (time-series scatter by horizon) | `evaluate_embeddings_results.py` | `baseline_results/timeseries_allgenes/` |
+| Fig. 5d (single-cell trajectories) | `plot_timeseries_feature_trends.py` | `baseline_results/timeseries_allgenes/` (MLP, seed 42) |
+| Supplementary Table 1 (JSON fields) | `create_json_alive.py`, `create_json_unborn.py` | raw CMOS tables |
+| Supplementary Table 2 (fate accuracy by stage) | `evaluate_embeddings_results.py`, `run_ml_baseline_no_embeddings.py` | "Phase Accuracy" blocks of `comparison_summary.txt` (seed 42) |
+
+---
+
+## Script reference
+
+### Data preparation
+
+| Script | Purpose |
+|--------|---------|
+| `build_lineage_tree.py` | Builds the parent → daughter and daughter → parent lineage tables from CMOS names. |
+| `create_json_alive.py` | Converts the raw CMOS tables into per-cell, per-time-point alive records (`sample_<N>_alive.json`). |
+| `create_json_unborn.py` | Builds the full intermediate representation with lifecycle states (unborn, alive, divided, dead); not read by the models. |
+| `images/extract_cell_slices.py` | Extracts the central 2D raw-membrane and segmentation slice of each cell at each time point (896 × 896, fixed scale, target cell marked with a yellow "x"). |
+| `images/plot_3d_cell_meshes.py` | Interactive 3D views of the volumes for Fig. 1b. |
+| `download_gemma3_4b.py` | Downloads `gemma-3-4b-it` into `gemma3_4b/` and checks that it loads. |
+| `generate_dataset.py` | Serializes valid time points as `Time_t: volume=..., surface_area=..., age=..., gene_g=...`, builds the sliding windows and targets of the three tasks, and writes the splits (fate-stratified for cell fate; one shared 80/20 cell-level split for division and time series). |
+
+### Models and evaluation
+
+| Script | Purpose |
+|--------|---------|
+| `baseline_embeddings.py` | Extracts frozen Gemma 3 embeddings (text, or image + text) and trains the linear and MLP heads for all three tasks; caches embeddings and writes predictions to `baseline_results/`. |
+| `run_ml_baseline_no_embeddings.py` | Conventional baselines on the concatenated measurements of the same windows (2,075 features for 5 × [volume, surface area, age, 412 genes]). |
+| `run_ml_feature_ablation_no_embeddings.py` | Conventional baselines with gene-only and size + gene inputs. |
+| `evaluate_embeddings_results.py` | Computes metrics (accuracy, macro/weighted F1 and AUROC, per-class scores, stage-wise accuracy; MAE and RMSE; pooled time-series MAE), merges them across seeds into `comparison_summary.txt` and draws diagnostic plots. |
+
+### Ablations and sweeps
+
+| Script | Purpose |
+|--------|---------|
+| `test_cellfate_feature_ablation.py` | Cell fate with gene-only and size + gene inputs (embeddings). |
+| `test_division_time_feature_ablation.py` | Cell division with gene-only and size + gene inputs (embeddings). |
+| `test_timeseries_feature_ablation.py` | Time series with ablated inputs; targets always include all 415 features. |
+| `test_cellfate_varying_genes.py` | Cell fate with random gene panels of 2–400 genes (5 subsets per size, seed 42). |
+| `test_cellfate_division_varying_input.py` | Cell fate and division with 1–10 input time points on a matched dataset (same cells and window endpoints for every length). |
+
+### Plotting
+
+| Script | Purpose |
+|--------|---------|
+| `plot_style.py` | Shared matplotlib style imported by all plotting scripts. |
+| `generate_comparison_heatmaps_by_task.py` | Model × input-feature heatmaps (Fig. 2b). |
+| `plot_cellfate_perclass_table.py` | Per-class window counts, recall and AUROC table (Fig. 3b). |
+| `plot_cellfate_confusion_matrix.py` | Confusion matrix (Fig. 3d). |
+| `plot_cellfate_feature_ablation.py` | Accuracy and AUROC across input features (Fig. 3e). |
+| `plot_cellfate_varying_genes.py` | Accuracy and AUROC vs number of genes (Fig. 3f). |
+| `plot_varying_input_lengths.py` | Performance vs number of input time points (Figs. 3g, 4e). |
+| `plot_division_time_feature_ablation.py` | Division feature ablation and dependence on age, volume and surface area (Figs. 4c, 4d). |
+| `plot_timeseries_feature_ablation.py` | Pooled time-series MAE across input features (Fig. 5b). |
+| `plot_timeseries_feature_trends.py` | Stitched whole-lifetime forecasts of single test cells, ranked by an absolute similarity score (Fig. 5d). |
+
+---
+
+## Requirements
+
+Python 3 with `numpy`, `pandas`, `scikit-learn`, `matplotlib`, `torch`, `transformers` (4.54 was used),
+`huggingface_hub`, `Pillow`, `nibabel`, `scipy`, `tqdm` and `plotly` (3D views only). Embedding extraction needs a GPU
+that fits Gemma 3 4B in bfloat16; the conventional baselines and plotting scripts run on CPU.
+
+---
+
+## License
+
+This code is released under the [MIT License](LICENSE).
+
+## Citation
+
+If you use this code, please cite:
+
+> Jingfeng Pan, Manuel Schürch and Guoye Guan. CellDev-LLM: A Multimodal Large Language Model Framework for Predicting Cellular Dynamics
+> during *Caenorhabditis elegans* Embryogenesis.

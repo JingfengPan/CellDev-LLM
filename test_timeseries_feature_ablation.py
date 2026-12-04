@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
 """
 Purpose:
-    Feature-ablated sliding-window timeseries datasets feeding embedding stacks analogous to cellfate/division ablations.
+    Time-series feature ablation for the embedding models. Input windows drop features from every time point
+    (``genes``: gene only; ``volume_surface_genes``: size + gene), while the prediction targets always comprise all
+    415 features (volume, surface area, age and 412 genes) of the next ``--output_length`` time points. Uses the
+    unified cell-level splits of ``generate_dataset.py``, Gemma 3 embeddings and one multioutput linear / MLP head
+    with standardized targets, as in ``baseline_embeddings.py``.
+
+Used in the paper:
+    Gene-only and size + gene bars of Fig. 5b.
 
 Input:
-    - CLI paths ``--data_folder`` etc., sliding lengths (defaults embedded near argparse), GPU selectors matching other sweep utilities.
+    - CLI ``--data_folder`` (default ``data/raw``), ``--output_dir`` (default ``timeseries_feature_ablation``),
+      ``--input_length`` / ``--output_length`` (default 5 / 5), ``--seed_start`` / ``--n_seeds`` (default 42 / 5),
+      ``--embedding_batch_size`` (default 1), ``--embedding_max_length`` (default: no truncation), ``--gpu``.
 
 Output:
-    - Outputs rooted under ``timeseries_feature_ablation`` naming conventions with JSON summaries referenced by plotting scripts.
+    - Per-dataset datasets and ``results_seed*.json`` under ``<output_dir>/<dataset>/``, and
+      ``<output_dir>/summary.json`` read by ``plot_timeseries_feature_ablation.py``.
 """
 
 import os
@@ -17,7 +27,6 @@ import argparse
 from typing import Dict, List, Set, Tuple
 
 import numpy as np
-from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import Ridge
 from sklearn.neural_network import MLPRegressor
@@ -62,45 +71,12 @@ def get_unified_cell_split_timeseries(
     processor: DatasetProcessor,
     seed: int = 42,
 ) -> Tuple[Set[Tuple[int, str]], Set[Tuple[int, str]]]:
-    """Train/test split over cells that have at least one valid timeseries window."""
-    raw_data = processor.load_json_files(state='alive')
-    min_span = processor.input_length + processor.output_length
-    valid_cells: List[Tuple[int, str]] = []
+    """Return the main dataset's train/test cell split (same as ``generate_dataset.py``).
 
-    for sample_idx, sample in raw_data:
-        for cell_name, cell_time_data in sample.items():
-            if not isinstance(cell_time_data, dict):
-                continue
-            time_points = sorted(cell_time_data.keys(), key=int)
-            if len(time_points) < min_span:
-                continue
-            has_valid = False
-            for i in range(len(time_points) - min_span + 1):
-                input_times = time_points[i : i + processor.input_length]
-                output_times = time_points[
-                    i + processor.input_length : i + processor.input_length + processor.output_length
-                ]
-                ok = True
-                for t_str in input_times + output_times:
-                    rec = cell_time_data.get(t_str)
-                    if not processor.is_valid_timepoint(rec):
-                        ok = False
-                        break
-                if ok:
-                    has_valid = True
-                    break
-            if has_valid:
-                valid_cells.append((sample_idx, cell_name))
-
-    if not valid_cells:
-        return set(), set()
-
-    unique_cells = sorted(set(valid_cells))
-    cell_indices = np.arange(len(unique_cells))
-    train_idx, test_idx = train_test_split(cell_indices, test_size=0.2, random_state=seed)
-    train_cells = {unique_cells[int(i)] for i in train_idx}
-    test_cells = {unique_cells[int(i)] for i in test_idx}
-    return train_cells, test_cells
+    Uses ``DatasetProcessor._get_unified_train_test_split`` so the ablation bundles are evaluated on exactly the
+    same train/test cells as ``timeseries_allgenes`` in ``baseline_results`` (paired comparison).
+    """
+    return processor._get_unified_train_test_split(seed=seed)
 
 
 def save_timeseries_data_with_features(
@@ -234,6 +210,25 @@ def _regression_metrics_flat(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str
     }
 
 
+def _fit_predict_timeseries(model, train_X, test_X, train_y, vec_dim):
+    """Fit on per-output standardized targets and apply the baseline output constraints.
+
+    Matches ``baseline_embeddings.train_timeseries_single_model`` (target StandardScaler, inverse transform,
+    volume / surface area >= 10, age and genes >= 0) so ablation and baseline numbers are comparable.
+    """
+    y_scaler = StandardScaler()
+    model.fit(train_X, y_scaler.fit_transform(train_y))
+
+    def _predict(X):
+        pred = y_scaler.inverse_transform(model.predict(X))
+        for start in range(0, pred.shape[1], vec_dim):
+            pred[:, start:start + 2] = np.maximum(pred[:, start:start + 2], 10.0)
+            pred[:, start + 2:start + vec_dim] = np.maximum(pred[:, start + 2:start + vec_dim], 0.0)
+        return pred
+
+    return _predict(train_X), _predict(test_X)
+
+
 def test_timeseries_with_features(
     extractor: BaseEmbeddingExtractor,
     dataset_name: str,
@@ -292,9 +287,9 @@ def test_timeseries_with_features(
 
     print("      Training linear predictor...")
     linear_predictor = Ridge(alpha=1.0, random_state=split_seed)
-    linear_predictor.fit(train_X, train_y)
-    train_pred_linear = linear_predictor.predict(train_X)
-    test_pred_linear = linear_predictor.predict(test_X)
+    train_pred_linear, test_pred_linear = _fit_predict_timeseries(
+        linear_predictor, train_X, test_X, train_y, vec_dim=3 + len(gene_order)
+    )
 
     tr_lin = _regression_metrics_flat(train_y, train_pred_linear)
     te_lin = _regression_metrics_flat(test_y, test_pred_linear)
@@ -318,9 +313,9 @@ def test_timeseries_with_features(
         random_state=split_seed,
         early_stopping=True,
     )
-    mlp_predictor.fit(train_X, train_y)
-    train_pred_mlp = mlp_predictor.predict(train_X)
-    test_pred_mlp = mlp_predictor.predict(test_X)
+    train_pred_mlp, test_pred_mlp = _fit_predict_timeseries(
+        mlp_predictor, train_X, test_X, train_y, vec_dim=3 + len(gene_order)
+    )
 
     tr_mlp = _regression_metrics_flat(train_y, train_pred_mlp)
     te_mlp = _regression_metrics_flat(test_y, test_pred_mlp)
@@ -422,6 +417,12 @@ def main():
             "name": "volume_surface_genes",
             "config": {"volume": True, "surface_area": True, "age": False, "genes": True},
             "description": "volume + surface_area + genes (input); output = full allgenes",
+        },
+        # Full feature set on the same ablation split and heads, so all three bars are directly comparable.
+        {
+            "name": "age_volume_surface_genes",
+            "config": {"volume": True, "surface_area": True, "age": True, "genes": True},
+            "description": "age + volume + surface_area + genes (input); output = full allgenes",
         },
     ]
 

@@ -1,8 +1,24 @@
 """
-Extract 2D slices from 3D cell images - Raw Membrane and Segmentation styles.
-Supports both visualization types with centered 896x896 square images.
+Purpose:
+    Extract the 2D image slices given to the multimodal LLM (paper Methods, "Generation of image-based cell
+    slices"). For every cell and time point, the central z-slice of the cell is taken from the CMOS raw-membrane
+    (RawMemb) and segmentation (SegCell) volumes, cropped and resized so the target cell is centered in an
+    896 x 896 image, using one fixed scale factor for all images (the first cell at time point 1 fills ~80% of
+    the frame). Raw-membrane slices use bilinear and segmentation slices nearest-neighbor interpolation;
+    segmentation labels get fixed pseudorandom RGB colors, and a small yellow "x" marks the target cell.
+
+Input (in the images folder: this script's folder ``images/`` by default, or ``--images-dir`` /
+``$CELLDEV_IMAGES_DIR``):
+    - ``RawMemb/`` and ``SegCell/`` NIfTI volumes per time point, and ``name_dict.json`` (cell ID -> name).
+
+Output:
+    - ``cell_slices/time_TTT/cell_<id>_<name>/{rawmemb,segmentation}/slice_SSS.png`` plus
+      ``cell_slices/time_TTT/metadata.json`` (center slice per cell), read by ``generate_dataset.py``.
+    - Optional labeled images with cell names overlaid; these are for visual inspection only and were never
+      given to the models.
 """
 
+import os
 import numpy as np
 import nibabel as nib
 from pathlib import Path
@@ -18,11 +34,22 @@ import argparse
 
 
 # Configuration
-BASE_DIR = Path("/michorlab/jingfeng/virtual_cell/images")
-SEGCELL_DIR = BASE_DIR / "SegCell"
-RAWMEMB_DIR = BASE_DIR / "RawMemb"
-OUTPUT_DIR = BASE_DIR / "cell_slices"
-NAME_DICT_PATH = BASE_DIR / "name_dict.json"
+# Folder holding RawMemb/, SegCell/ and name_dict.json; cell_slices/ is written there too. Defaults to this
+# script's folder (images/); override with --images-dir or the CELLDEV_IMAGES_DIR environment variable.
+IMAGES_DIR_ENV = "CELLDEV_IMAGES_DIR"
+
+
+def _set_base_dir(base_dir) -> None:
+    """Point all data paths at ``base_dir`` (also read by worker processes through the environment)."""
+    global BASE_DIR, SEGCELL_DIR, RAWMEMB_DIR, OUTPUT_DIR, NAME_DICT_PATH
+    BASE_DIR = Path(base_dir).resolve()
+    SEGCELL_DIR = BASE_DIR / "SegCell"
+    RAWMEMB_DIR = BASE_DIR / "RawMemb"
+    OUTPUT_DIR = BASE_DIR / "cell_slices"
+    NAME_DICT_PATH = BASE_DIR / "name_dict.json"
+
+
+_set_base_dir(os.environ.get(IMAGES_DIR_ENV) or Path(__file__).resolve().parent)
 
 # Slice extraction options
 SLICE_AXIS = 'z'  # 'z' = XY plane (data[:, :, slice_idx]), 'y' = XZ plane, 'x' = YZ plane
@@ -693,7 +720,13 @@ def main():
                              "'labeled' only with labels; 'unlabeled' only without (default: both)"))
     parser.add_argument('--target-coverage', type=float, default=None,
                        help=f'Target cell coverage as fraction of image (default: {TARGET_CELL_COVERAGE}). ')
+    parser.add_argument('--images-dir', type=str, default=None,
+                       help=f'Folder with RawMemb/, SegCell/ and name_dict.json; cell_slices/ is written there '
+                            f"(default: ${IMAGES_DIR_ENV} or the folder of this script, currently {BASE_DIR})")
     args = parser.parse_args()
+    if args.images_dir:
+        os.environ[IMAGES_DIR_ENV] = str(Path(args.images_dir).resolve())  # inherited by worker processes
+        _set_base_dir(args.images_dir)
     
     print("Starting slice extraction...")
     print(f"Output directory: {OUTPUT_DIR}")

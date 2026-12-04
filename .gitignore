@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# Model weights (download with download_gemma3_4b.py)
+gemma3_4b/
+
+# Data (from the CMOS database; not redistributed). Only the lineage table is tracked.
+data/*
+!data/lineage_tree_children.csv
+json/
+images/RawMemb/
+images/SegCell/
+images/cell_slices/
+images/name_dict.json
+*.nii
+*.nii.gz
+
+# Generated results and figures
+baseline_results/
+cellfate_feature_ablation/
+division_time_feature_ablation/
+timeseries_feature_ablation/
+ml_feature_ablation_no_embeddings/
+varying_genes/
+varying_input_lengths/
+plots/
+
+# Local / unpublished
+unused/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
